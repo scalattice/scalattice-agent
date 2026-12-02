@@ -168,7 +168,8 @@ fn handle_request(
             n_ctx,
             offload_kqv,
             chat_template,
-            thinking,
+            controls,
+            selection,
         } => {
             busy.store(true, Ordering::Relaxed);
             let result = run_invoke(
@@ -182,7 +183,8 @@ fn handle_request(
                 n_ctx,
                 offload_kqv.unwrap_or(true),
                 chat_template,
-                thinking,
+                controls,
+                selection,
                 stdout,
             );
             busy.store(false, Ordering::Relaxed);
@@ -202,7 +204,8 @@ fn run_invoke(
     n_ctx: u32,
     offload_kqv: bool,
     chat_template: String,
-    thinking: String,
+    controls: Vec<crate::protocol::ControlSpec>,
+    selection: crate::protocol::ControlSelection,
     stdout: &mut impl Write,
 ) -> Result<()> {
     let job_id = id.to_string();
@@ -256,7 +259,8 @@ fn run_invoke(
                 n_ctx,
                 offload_kqv,
                 chat_template,
-                thinking,
+                controls,
+                selection,
             };
             crate::llm::report_work_progress("start", 0.0);
             generate_with_callback(&config, |piece| {

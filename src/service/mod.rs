@@ -84,6 +84,10 @@ pub fn prepare_wedge_restart(hung_secs: u64) {
         "event loop wedged for {hung_secs}s; restarting"
     )));
     prepare_process_exit_cleanup();
+    // Windows has no Restart=always equivalent; don't rely on the scheduled-task
+    // watchdog alone (it never fires on battery with default task settings).
+    #[cfg(windows)]
+    platform::schedule_self_restart();
 }
 
 /// OS scheduler tick: start a dead agent, or kill one that has frozen mid-session.
