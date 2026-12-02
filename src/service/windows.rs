@@ -86,6 +86,15 @@ pub fn restart_runtime_from_saved_token() -> Result<()> {
     force_restart_background(&config, false)
 }
 
+/// Called right before a deliberate `process::exit` (wedge watchdog): start a detached
+/// helper that relaunches the agent once this PID is gone. Without it the restart
+/// depends entirely on Task Scheduler, which may not run (e.g. laptop on battery).
+pub fn schedule_self_restart() {
+    if let Err(err) = schedule_restart_after_pid_exits(std::process::id()) {
+        tracing::warn!("could not schedule self-restart after wedge exit: {err:#}");
+    }
+}
+
 /// Detached helper: wait until `pid` is gone, then launch background (+ tray).
 fn schedule_restart_after_pid_exits(pid: u32) -> Result<()> {
     let install = install_dir()?;
@@ -1301,6 +1310,7 @@ fn try_create_boot_task() -> Result<()> {
         .context("failed to run schtasks for boot task")?;
 
     if output.status.success() || boot_task_exists() {
+        relax_task_power_conditions(TASK_NAME_BOOT);
         return Ok(());
     }
 
@@ -1391,6 +1401,7 @@ fn try_create_scheduled_task() -> Result<()> {
         .context("failed to run schtasks")?;
 
     if output.status.success() || task_exists() {
+        relax_task_power_conditions(TASK_NAME);
         return Ok(());
     }
 
@@ -1429,6 +1440,7 @@ fn try_create_retry_task() -> Result<()> {
         .context("failed to create retry scheduled task")?;
 
     if output.status.success() || retry_task_exists() {
+        relax_task_power_conditions(TASK_NAME_RETRY);
         return Ok(());
     }
 
@@ -1438,6 +1450,28 @@ fn try_create_retry_task() -> Result<()> {
     }
 
     bail!("failed to register retry task: {}", stderr.trim());
+}
+
+/// `schtasks /Create` leaves Task Scheduler's default power conditions on: "don't
+/// start on battery" and "stop if switching to battery". On a laptop that means the
+/// 2-minute watchdog (and the logon/boot launchers) silently never run while
+/// unplugged, so an agent that exits after a network drop / wedge stays dead for
+/// hours. Relax those conditions and let missed runs fire as soon as possible.
+/// Best-effort: ignored when the task is not ours to modify (e.g. SYSTEM boot task
+/// outside an elevated session).
+fn relax_task_power_conditions(task_name: &str) {
+    let ps = format!(
+        "Set-ScheduledTask -TaskName '{}' -Settings (New-ScheduledTaskSettingsSet \
+         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable)",
+        task_name.replace('\'', "''")
+    );
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
 }
 
 fn retry_task_exists() -> bool {
@@ -1520,6 +1554,7 @@ fn try_create_tray_task() -> Result<()> {
         .context("failed to create tray scheduled task")?;
 
     if output.status.success() || tray_task_exists() {
+        relax_task_power_conditions(TRAY_TASK_NAME);
         return Ok(());
     }
 

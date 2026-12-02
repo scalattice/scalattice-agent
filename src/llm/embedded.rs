@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use super::ggml_devices::{metal_ggml_device_indices, vulkan_ggml_device_indices, cuda_ggml_device_indices};
-use super::prompt::{build_chat_prompt, sanitize_completion};
+use super::prompt::{build_chat_prompt, prompt_opens_think_block, sanitize_completion, PromptPolicy};
 use super::vision::{prefill_vision, prompt_needs_vision};
 
 static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
@@ -70,8 +70,12 @@ pub struct GenerateConfig {
     pub offload_kqv: bool,
     /// Catalog `chatTemplate`: `gguf` or `chatml`.
     pub chat_template: String,
-    /// Catalog `thinking`: `auto` or `none`.
-    pub thinking: String,
+    /// Catalog `shortCompletionCutoff`: `auto`, `never`, or `always`.
+    pub short_completion_cutoff: String,
+    /// The model's controls from the catalog, in config order.
+    pub controls: Vec<crate::protocol::ControlSpec>,
+    /// The request's choice for each control (control name → option id).
+    pub selection: crate::protocol::ControlSelection,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -335,17 +339,21 @@ pub fn generate_with_callback(
             super::progress::report("context", 1.0);
 
             let prefill_start = Instant::now();
+            let policy = PromptPolicy::from_catalog(
+                &config.chat_template,
+                &config.controls,
+                &config.selection,
+                &config.short_completion_cutoff,
+            );
             let prompt = build_chat_prompt(
                 model,
                 &config.messages,
                 config.max_tokens,
                 ctx_tokens,
                 &config.model_id,
-                super::prompt::PromptPolicy::from_catalog_fields(
-                    &config.chat_template,
-                    &config.thinking,
-                ),
+                &policy,
             )?;
+            let think_open = prompt_opens_think_block(&prompt, &policy);
             let max_tokens = config.max_tokens.max(1).min(crate::protocol::ABSOLUTE_MAX_COMPLETION_TOKENS)
                 as usize;
 
@@ -419,6 +427,10 @@ pub fn generate_with_callback(
             let mut batch = LlamaBatch::new(1, 1);
             let mut vocab_zero_run = 0u32;
             let mut vocab_zero_pending = String::new();
+            if think_open {
+                content.push_str(policy.reasoning_open());
+                on_token(policy.reasoning_open());
+            }
 
             while generated < max_tokens as u32 {
                 let token = sampler.sample(&ctx, sample_idx);
@@ -1277,6 +1289,88 @@ mod tests {
         build_virtual_card, offload_layer_budget, vulkan_runtime_supported, PoolDevice,
     };
     use crate::specs::ComputeDevice;
+
+    /// Real-model check of the thinking switch and the opening-tag fix. Skipped
+    /// unless a GGUF is given:
+    /// SCALATTICE_TEST_GGUF=/path/model.gguf cargo test --bin scalattice-agent \
+    ///   real_model_thinking_switch -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs SCALATTICE_TEST_GGUF pointing at a real chat model"]
+    fn real_model_thinking_switch() {
+        let Ok(path) = std::env::var("SCALATTICE_TEST_GGUF") else {
+            return;
+        };
+        init_backend().expect("init llama backend");
+        let card = VirtualCard {
+            devices: vec![PoolDevice {
+                id: "cpu:0".into(),
+                kind: "cpu".into(),
+                name: "CPU".into(),
+                vram_gb: 0,
+                cuda_index: None,
+            }],
+            strategy: crate::compute_pool::PoolStrategy::CpuOnly,
+            display_name: "CPU".into(),
+            total_vram_gb: 0,
+            tensor_split: vec![],
+            cuda_device_ids: vec![],
+            uses_vulkan: false,
+            gpu_layer_budget: 0,
+        };
+        // An admin-defined control with values the agent has never heard of: it must
+        // follow these, not `/think` and `/no_think`.
+        let builtin = |on: &str, off: &str| crate::protocol::ControlSpec {
+            name: "thinking".into(),
+            options: vec![
+                crate::protocol::ControlOption { id: "on".into(), value: on.into(), on: true },
+                crate::protocol::ControlOption { id: "off".into(), value: off.into(), on: false },
+            ],
+            default_option: String::new(),
+            local_agent: "auto".into(),
+            response: crate::protocol::ControlResponse {
+                reasoning_open: "<think>".into(),
+                reasoning_close: "</think>".into(),
+            },
+        };
+        let custom = crate::protocol::ControlSpec {
+            local_agent: "empty_block".into(),
+            ..builtin("/deep", "/quiet")
+        };
+        let pick = |id: &str| -> crate::protocol::ControlSelection {
+            [("thinking".to_string(), id.to_string())].into_iter().collect()
+        };
+        let stock = vec![builtin("/think", "/no_think")];
+        let custom_set = vec![custom];
+        let cases: [(&str, Vec<crate::protocol::ControlSpec>, crate::protocol::ControlSelection); 5] = [
+            ("What is 2+2? Answer in one short sentence.", stock.clone(), Default::default()),
+            ("What is 2+2? Answer in one short sentence. /no_think", stock.clone(), pick("off")),
+            ("What is 2+2? Answer in one short sentence. /think", stock.clone(), pick("on")),
+            ("What is 2+2? Answer in one short sentence. /deep", custom_set.clone(), pick("on")),
+            ("What is 2+2? Answer in one short sentence. /quiet", custom_set.clone(), pick("off")),
+        ];
+        for (user, controls, selection) in cases {
+            let cfg = GenerateConfig {
+                model_path: PathBuf::from(&path),
+                pool: card.clone(),
+                messages: vec![crate::protocol::ChatMessage {
+                    role: "user".into(),
+                    content: user.into(),
+                    images: Vec::new(),
+                }],
+                // Large enough that the short-completion rule does not force thinking off.
+                max_tokens: 768,
+                model_id: "real-model-test".into(),
+                n_ctx: 4096,
+                offload_kqv: false,
+                chat_template: "gguf".into(),
+                short_completion_cutoff: "auto".into(),
+                controls,
+                selection,
+            };
+            let out = generate_with_callback(&cfg, |_| {}).expect("generate");
+            println!("=== {user}\n{}\n", out.content);
+        }
+    }
 
     #[test]
     fn vocab_zero_run_trips_after_eight_bangs() {

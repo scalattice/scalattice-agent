@@ -2157,6 +2157,7 @@ impl Supervisor {
         on_delta: Option<Box<dyn FnMut(String) + Send>>,
         preferred_slot_id: Option<&str>,
         n_ctx_override: u32,
+        selection: &crate::protocol::ControlSelection,
     ) -> Result<(String, u32, u32, InvokeTimings, String)> {
         let cancel = self.register_job_cancel(job_id).await;
         // Heal orphan busy/checkouts before placement. Race cancel against the
@@ -2555,6 +2556,7 @@ impl Supervisor {
                     on_delta.as_mut(),
                     &cancel,
                     n_ctx_override,
+                    selection,
                 )
                 .await
             } else {
@@ -2569,6 +2571,7 @@ impl Supervisor {
                     on_delta.as_mut(),
                     &cancel,
                     n_ctx_override,
+                    selection,
                 )
                 .await
             };
@@ -3029,6 +3032,7 @@ impl Supervisor {
         on_delta: Option<&mut Box<dyn FnMut(String) + Send>>,
         cancel: &JobCancel,
         n_ctx_override: u32,
+        selection: &crate::protocol::ControlSelection,
     ) -> Result<(String, u32, u32, InvokeTimings, String)> {
         let slot_id = placement
             .slot_ids
@@ -3162,7 +3166,9 @@ impl Supervisor {
                 n_ctx,
                 offload_kqv: Some(offload_kqv),
                 chat_template: model.chat_template.clone(),
-                thinking: model.thinking.clone(),
+                short_completion_cutoff: model.short_completion_cutoff.clone(),
+                controls: model.controls.clone(),
+                selection: selection.clone(),
             },
             on_delta,
             cancel,
@@ -3211,6 +3217,7 @@ impl Supervisor {
         on_delta: Option<&mut Box<dyn FnMut(String) + Send>>,
         cancel: &JobCancel,
         n_ctx_override: u32,
+        selection: &crate::protocol::ControlSelection,
     ) -> Result<(String, u32, u32, InvokeTimings, String)> {
         // Slots already claimed busy by invoke(). Pause siblings, run TP, restore.
         let sibling_pids: Vec<(String, Option<u32>)> = {
@@ -3322,7 +3329,9 @@ impl Supervisor {
                 n_ctx,
                 offload_kqv: Some(offload_kqv),
                 chat_template: model.chat_template.clone(),
-                thinking: model.thinking.clone(),
+                short_completion_cutoff: model.short_completion_cutoff.clone(),
+                controls: model.controls.clone(),
+                selection: selection.clone(),
             },
             on_delta,
             cancel,

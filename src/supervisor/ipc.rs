@@ -36,8 +36,15 @@ pub enum WorkerRequest {
         offload_kqv: Option<bool>,
         #[serde(default)]
         chat_template: String,
+        /// Catalog shortCompletionCutoff: auto|never|always.
         #[serde(default)]
-        thinking: String,
+        short_completion_cutoff: String,
+        /// The model's controls, from the catalog.
+        #[serde(default)]
+        controls: Vec<crate::protocol::ControlSpec>,
+        /// The request's choice for each control.
+        #[serde(default)]
+        selection: crate::protocol::ControlSelection,
     },
     Evict {
         id: String,

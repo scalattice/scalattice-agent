@@ -35,6 +35,48 @@ pub struct ModelWeights {
     pub mirror_url: Option<String>,
 }
 
+/// One option a control can take. `value` is the text that selects it in a prompt
+/// (a tag, a word, or a marker); `on` marks the option that turns the switch on.
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct ControlOption {
+    pub id: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub on: bool,
+}
+
+/// The reasoning markers a model's responses use, when it has a reasoning block.
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct ControlResponse {
+    #[serde(rename = "reasoningOpen", default)]
+    pub reasoning_open: String,
+    #[serde(rename = "reasoningClose", default)]
+    pub reasoning_close: String,
+}
+
+/// One switch a model takes, as the admin configured it per model or family. The
+/// server sends the list; the agent applies it and names none of the switches.
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct ControlSpec {
+    pub name: String,
+    #[serde(default)]
+    pub options: Vec<ControlOption>,
+    /// Option id used when the request selects none for this control.
+    #[serde(rename = "defaultOption", default)]
+    pub default_option: String,
+    /// What the agent does with the option values: `auto` (or `tags`), `strip_tags`,
+    /// or `empty_block`. Empty means `auto`.
+    #[serde(rename = "localAgent", default)]
+    pub local_agent: String,
+    #[serde(default)]
+    pub response: ControlResponse,
+}
+
+/// The request's choices: control name → option id. Controls the request left out
+/// are absent.
+pub type ControlSelection = std::collections::BTreeMap<String, String>;
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct CatalogModel {
     #[serde(rename = "modelId")]
@@ -48,9 +90,12 @@ pub struct CatalogModel {
     /// Catalog: `gguf` (default) or `chatml`. Empty deserializes as gguf.
     #[serde(rename = "chatTemplate", default)]
     pub chat_template: String,
-    /// Catalog: `auto` (default), `none`, or `always`. Empty deserializes as auto.
-    #[serde(rename = "thinking", default)]
-    pub thinking: String,
+    /// Catalog: `auto` (default), `never`, or `always`. From the request config.
+    #[serde(rename = "shortCompletionCutoff", default)]
+    pub short_completion_cutoff: String,
+    /// The model's admin-defined switches (thinking and the rest), in config order.
+    #[serde(default)]
+    pub controls: Vec<ControlSpec>,
     #[serde(rename = "usdPerImage", default)]
     pub usd_per_image: f64,
     #[serde(rename = "imageMaxN", default)]
@@ -382,6 +427,9 @@ pub struct InvokeMessage {
     /// Optional override for llama n_ctx (0 = agent plans from catalog + card).
     #[serde(default, rename = "nCtx")]
     pub n_ctx: u32,
+    /// The request's choice for each of the model's controls (control name → option id).
+    #[serde(default)]
+    pub controls: ControlSelection,
 }
 
 #[derive(Debug, Deserialize)]
@@ -817,26 +865,37 @@ mod tests {
 
     #[test]
     fn catalog_chat_serving_comes_from_fields_not_model_id() {
-        let mut m = CatalogModel {
+        let m = CatalogModel {
             model_id: "anything".into(),
             ..CatalogModel::default()
         };
         assert!(!m.chat_template.eq_ignore_ascii_case("chatml"));
-        assert!(!m.thinking.eq_ignore_ascii_case("none"));
-        m.chat_template = "chatml".into();
-        m.thinking = "none".into();
-        assert!(m.chat_template.eq_ignore_ascii_case("chatml"));
-        assert!(m.thinking.eq_ignore_ascii_case("none"));
-        assert!(!m.thinking.eq_ignore_ascii_case("always"));
-        m.thinking = "always".into();
-        assert!(m.thinking.eq_ignore_ascii_case("always"));
-        assert!(!m.thinking.eq_ignore_ascii_case("none"));
+        assert!(m.short_completion_cutoff.is_empty());
+        assert!(m.controls.is_empty());
         let wired: CatalogModel = serde_json::from_str(
-            r#"{"modelId":"x","chatTemplate":"chatml","thinking":"none"}"#,
+            r#"{"modelId":"x","chatTemplate":"chatml","shortCompletionCutoff":"never","controls":[{"name":"depth","options":[{"id":"deep","value":"/deep","on":true},{"id":"quiet","value":"/quiet"}],"defaultOption":"quiet","localAgent":"empty_block","response":{"reasoningOpen":"<r>","reasoningClose":"</r>"}}]}"#,
         )
         .unwrap();
         assert!(wired.chat_template.eq_ignore_ascii_case("chatml"));
-        assert!(wired.thinking.eq_ignore_ascii_case("none"));
+        assert_eq!(wired.short_completion_cutoff, "never");
+        assert_eq!(wired.controls.len(), 1);
+        let depth = &wired.controls[0];
+        assert_eq!(depth.name, "depth");
+        assert!(depth.options[0].on && !depth.options[1].on);
+        assert_eq!(depth.default_option, "quiet");
+        assert_eq!(depth.local_agent, "empty_block");
+        assert_eq!(depth.response.reasoning_open, "<r>");
+    }
+
+    #[test]
+    fn invoke_carries_the_request_selection() {
+        let raw = r#"{"type":"invoke","id":"r1","modelId":"m","runtimeModel":"r","controls":{"depth":"deep"}}"#;
+        let msg: InvokeMessage = serde_json::from_str(raw).unwrap();
+        assert_eq!(msg.controls.get("depth").map(String::as_str), Some("deep"));
+        let bare: InvokeMessage =
+            serde_json::from_str(r#"{"type":"invoke","id":"r2","modelId":"m","runtimeModel":"r"}"#)
+                .unwrap();
+        assert!(bare.controls.is_empty());
     }
 
     #[test]

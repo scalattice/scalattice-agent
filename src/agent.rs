@@ -583,7 +583,8 @@ impl SessionState {
             runtime_model: runtime_hint.to_string(),
             job_kind: String::new(),
             chat_template: String::new(),
-            thinking: String::new(),
+            short_completion_cutoff: String::new(),
+            controls: Vec::new(),
             usd_per_image: 0.0,
             image_max_n: 0,
             max_context_tokens: 4096,
@@ -1212,7 +1213,20 @@ impl EventLoopLiveness {
         let _ = std::thread::Builder::new()
             .name("scalattice-liveness".into())
             .spawn(move || loop {
+                let slept_from_wall = wall_now_ms();
+                let slept_from_mono = liveness_now_ms();
                 std::thread::sleep(Duration::from_secs(15));
+                // If this 15s sleep took far longer, the whole process was suspended
+                // (laptop sleep / modern standby). The event loop was frozen with us,
+                // not wedged: give it a fresh grace period instead of exiting.
+                let overslept_ms = wall_now_ms()
+                    .saturating_sub(slept_from_wall)
+                    .max(liveness_now_ms().saturating_sub(slept_from_mono));
+                if overslept_ms > 45_000 {
+                    info!(overslept_secs = overslept_ms / 1000, "process resumed from suspend; resetting wedge watchdog");
+                    EVENT_LOOP_LAST_TICK_MS.store(liveness_now_ms(), Ordering::Relaxed);
+                    continue;
+                }
                 let last = EVENT_LOOP_LAST_TICK_MS.load(Ordering::Relaxed);
                 let hung_for = liveness_now_ms().saturating_sub(last);
                 if hung_for >= EVENT_LOOP_WEDGE_AFTER.as_millis() as u64 {
@@ -3102,6 +3116,7 @@ async fn respond_invoke(
                     }
                 },
                 invoke.n_ctx,
+                &invoke.controls,
             )
             .await;
         drop(delta_tx);
