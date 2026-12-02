@@ -90,6 +90,9 @@ pub struct CatalogModel {
     /// Catalog: `gguf` (default) or `chatml`. Empty deserializes as gguf.
     #[serde(rename = "chatTemplate", default)]
     pub chat_template: String,
+    /// Catalog: `auto` (default), `never`, or `always`. From the request config.
+    #[serde(rename = "shortCompletionCutoff", default)]
+    pub short_completion_cutoff: String,
     /// The model's admin-defined switches (thinking and the rest), in config order.
     #[serde(default)]
     pub controls: Vec<ControlSpec>,
@@ -867,12 +870,14 @@ mod tests {
             ..CatalogModel::default()
         };
         assert!(!m.chat_template.eq_ignore_ascii_case("chatml"));
+        assert!(m.short_completion_cutoff.is_empty());
         assert!(m.controls.is_empty());
         let wired: CatalogModel = serde_json::from_str(
-            r#"{"modelId":"x","chatTemplate":"chatml","controls":[{"name":"depth","options":[{"id":"deep","value":"/deep","on":true},{"id":"quiet","value":"/quiet"}],"defaultOption":"quiet","localAgent":"empty_block","response":{"reasoningOpen":"<r>","reasoningClose":"</r>"}}]}"#,
+            r#"{"modelId":"x","chatTemplate":"chatml","shortCompletionCutoff":"never","controls":[{"name":"depth","options":[{"id":"deep","value":"/deep","on":true},{"id":"quiet","value":"/quiet"}],"defaultOption":"quiet","localAgent":"empty_block","response":{"reasoningOpen":"<r>","reasoningClose":"</r>"}}]}"#,
         )
         .unwrap();
         assert!(wired.chat_template.eq_ignore_ascii_case("chatml"));
+        assert_eq!(wired.short_completion_cutoff, "never");
         assert_eq!(wired.controls.len(), 1);
         let depth = &wired.controls[0];
         assert_eq!(depth.name, "depth");

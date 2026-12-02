@@ -296,6 +296,7 @@ mod tests {
             runtime_model: "qwen-image-2512".into(),
             job_kind: "image".into(),
             chat_template: String::new(),
+            short_completion_cutoff: String::new(),
             controls: Vec::new(),
             usd_per_image: 0.03,
             image_max_n: 1,

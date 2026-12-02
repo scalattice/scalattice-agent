@@ -168,6 +168,7 @@ fn handle_request(
             n_ctx,
             offload_kqv,
             chat_template,
+            short_completion_cutoff,
             controls,
             selection,
         } => {
@@ -183,6 +184,7 @@ fn handle_request(
                 n_ctx,
                 offload_kqv.unwrap_or(true),
                 chat_template,
+                short_completion_cutoff,
                 controls,
                 selection,
                 stdout,
@@ -204,6 +206,7 @@ fn run_invoke(
     n_ctx: u32,
     offload_kqv: bool,
     chat_template: String,
+    short_completion_cutoff: String,
     controls: Vec<crate::protocol::ControlSpec>,
     selection: crate::protocol::ControlSelection,
     stdout: &mut impl Write,
@@ -259,6 +262,7 @@ fn run_invoke(
                 n_ctx,
                 offload_kqv,
                 chat_template,
+                short_completion_cutoff,
                 controls,
                 selection,
             };

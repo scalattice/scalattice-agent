@@ -70,6 +70,8 @@ pub struct GenerateConfig {
     pub offload_kqv: bool,
     /// Catalog `chatTemplate`: `gguf` or `chatml`.
     pub chat_template: String,
+    /// Catalog `shortCompletionCutoff`: `auto`, `never`, or `always`.
+    pub short_completion_cutoff: String,
     /// The model's controls from the catalog, in config order.
     pub controls: Vec<crate::protocol::ControlSpec>,
     /// The request's choice for each control (control name → option id).
@@ -341,6 +343,7 @@ pub fn generate_with_callback(
                 &config.chat_template,
                 &config.controls,
                 &config.selection,
+                &config.short_completion_cutoff,
             );
             let prompt = build_chat_prompt(
                 model,
@@ -1360,6 +1363,7 @@ mod tests {
                 n_ctx: 4096,
                 offload_kqv: false,
                 chat_template: "gguf".into(),
+                short_completion_cutoff: "auto".into(),
                 controls,
                 selection,
             };

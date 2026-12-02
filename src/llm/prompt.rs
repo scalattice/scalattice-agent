@@ -51,11 +51,34 @@ impl Injection {
 /// The model's serving contract for one request: its controls, the request's choices,
 /// and the reasoning markers. Nothing here names a switch; every value comes from the
 /// catalog.
+/// How the catalog wants short completions to treat thinking switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShortCompletionCutoff {
+    /// Force the off option when the completion budget cannot afford reasoning.
+    #[default]
+    Auto,
+    /// Never override the request's choice.
+    Never,
+    /// Always force the off option when the model has one.
+    Always,
+}
+
+impl ShortCompletionCutoff {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "never" => Self::Never,
+            "always" => Self::Always,
+            _ => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PromptPolicy {
     pub chatml: bool,
     pub controls: Vec<ControlSpec>,
     pub selection: ControlSelection,
+    short_completion_cutoff: ShortCompletionCutoff,
     reasoning_open: String,
     reasoning_close: String,
 }
@@ -65,6 +88,7 @@ impl PromptPolicy {
         chat_template: &str,
         controls: &[ControlSpec],
         selection: &ControlSelection,
+        short_completion_cutoff: &str,
     ) -> Self {
         // The first control that names both reasoning markers supplies them.
         let markers = controls.iter().map(|c| &c.response).find(|r| {
@@ -74,6 +98,7 @@ impl PromptPolicy {
             chatml: chat_template.trim().eq_ignore_ascii_case("chatml"),
             controls: controls.to_vec(),
             selection: selection.clone(),
+            short_completion_cutoff: ShortCompletionCutoff::parse(short_completion_cutoff),
             reasoning_open: markers
                 .map(|r| r.reasoning_open.trim().to_string())
                 .unwrap_or_default(),
@@ -156,10 +181,10 @@ impl PromptPolicy {
         close
     }
 
-    /// Forces thinking off when a completion cannot afford it. The first control with
-    /// an on and an off option takes its off option, but only when its switch can be
-    /// expressed (an empty block, a template that reads the value, or a template with
-    /// a reasoning block). The request cannot override this.
+    /// Forces thinking off per the catalog's shortCompletionCutoff. The first control
+    /// with an on and an off option takes its off option, but only when its switch can
+    /// be expressed (an empty block, a template that reads the value, or a template with
+    /// a reasoning block). The request cannot override this when the cutoff fires.
     fn override_short_completion(
         &mut self,
         template: Option<&str>,
@@ -167,8 +192,14 @@ impl PromptPolicy {
         max_tokens: u32,
         n_ctx: u32,
     ) {
-        if completion_can_afford_reasoning(max_tokens, n_ctx) {
-            return;
+        match self.short_completion_cutoff {
+            ShortCompletionCutoff::Never => return,
+            ShortCompletionCutoff::Auto
+                if completion_can_afford_reasoning(max_tokens, n_ctx) =>
+            {
+                return;
+            }
+            ShortCompletionCutoff::Auto | ShortCompletionCutoff::Always => {}
         }
         for control in &self.controls {
             if !control.options.iter().any(|o| o.on) {
@@ -480,11 +511,19 @@ mod tests {
     }
 
     fn policy(controls: Vec<ControlSpec>, selected: &[(&str, &str)]) -> PromptPolicy {
+        policy_with_cutoff(controls, selected, "auto")
+    }
+
+    fn policy_with_cutoff(
+        controls: Vec<ControlSpec>,
+        selected: &[(&str, &str)],
+        cutoff: &str,
+    ) -> PromptPolicy {
         let selection: ControlSelection = selected
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        PromptPolicy::from_catalog("", &controls, &selection)
+        PromptPolicy::from_catalog("", &controls, &selection, cutoff)
     }
 
     fn user(content: &str) -> Vec<ChatMessage> {
@@ -658,6 +697,28 @@ mod tests {
     fn short_completion_on_chatml_assumes_the_switch() {
         let mut p = policy(vec![control("thinking", "auto", "/think", "/no_think")], &[("thinking", "on")]);
         p.override_short_completion(None, true, 128, 4096);
+        assert_eq!(p.selection.get("thinking").map(String::as_str), Some("off"));
+    }
+
+    #[test]
+    fn short_completion_never_keeps_thinking_on() {
+        let mut p = policy_with_cutoff(
+            vec![control("thinking", "auto", "/think", "/no_think")],
+            &[("thinking", "on")],
+            "never",
+        );
+        p.override_short_completion(Some("'/think'"), false, 128, 4096);
+        assert_eq!(p.selection.get("thinking").map(String::as_str), Some("on"));
+    }
+
+    #[test]
+    fn short_completion_always_forces_off_even_when_affordable() {
+        let mut p = policy_with_cutoff(
+            vec![control("thinking", "auto", "/think", "/no_think")],
+            &[("thinking", "on")],
+            "always",
+        );
+        p.override_short_completion(Some("'/think'"), false, 1024, 4096);
         assert_eq!(p.selection.get("thinking").map(String::as_str), Some("off"));
     }
 

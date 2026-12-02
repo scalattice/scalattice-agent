@@ -583,6 +583,7 @@ impl SessionState {
             runtime_model: runtime_hint.to_string(),
             job_kind: String::new(),
             chat_template: String::new(),
+            short_completion_cutoff: String::new(),
             controls: Vec::new(),
             usd_per_image: 0.0,
             image_max_n: 0,
