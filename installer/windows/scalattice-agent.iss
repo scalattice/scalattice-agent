@@ -59,6 +59,16 @@ CloseApplications=force
 CloseApplicationsFilter=scalattice-agent.exe,scalattice-tray.exe,scalattice-slot-*.exe,*.dll,*.exe
 AppMutex=ScalatticeAgentSetup
 SetupMutex=ScalatticeAgentSetupGlobal
+; Sign during compile (not only the outer Setup after ISCC). Without this, Inno's
+; unins000.exe and temporary self-copies stay unsigned and Smart App Control /
+; Code Integrity can block Apps & Features uninstall (event 3077).
+; CI passes /DSignRelease and /Sscalattice=... when AZURE_CLIENT_SECRET is set.
+#ifdef SignRelease
+SignTool=scalattice
+SignedUninstaller=yes
+SignToolRetryCount=3
+SignToolRetryDelay=2000
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

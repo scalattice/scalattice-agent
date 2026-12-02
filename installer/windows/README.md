@@ -45,7 +45,9 @@ After install, a Scalattice icon stays in the Windows notification area (system 
 
 Uninstall via Windows Settings → Apps. The wizard asks whether to delete downloaded models; logs and settings are always removed.
 
-From a terminal:
+Release builds sign the Inno uninstaller (`unins000.exe`) during compile (`SignedUninstaller` + Azure Artifact Signing). That is required for Smart App Control / Code Integrity; signing only the outer `ScalatticeAgentSetup-*.exe` is not enough. Local builds without `AZURE_CLIENT_SECRET` still produce an unsigned uninstaller.
+
+If Apps & Features is blocked (Smart App Control, event 3077 on `unins000.exe`), use the signed agent binary instead — models are kept unless you pass `--purge`:
 
 ```text
 scalattice-agent uninstall --yes
