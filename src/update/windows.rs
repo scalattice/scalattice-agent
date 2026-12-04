@@ -31,12 +31,13 @@ pub async fn check_for_update() -> Result<UpdateCheckOutcome> {
     }
 }
 
-pub async fn install_latest_update() -> Result<()> {
+pub async fn install_latest_update(on_progress: &mut (dyn FnMut(&str) + Send)) -> Result<()> {
     let latest = fetch_latest_release().await?;
     let current = current_version().to_string();
     let update_available = compare_versions(&latest.version, &current) != Ordering::Equal;
     if !update_available {
         println!("Already on channel tip (v{current}).");
+        on_progress(&format!("Already on channel tip (v{current})."));
         return Ok(());
     }
     let latest_version = latest.version.clone();
@@ -47,8 +48,9 @@ pub async fn install_latest_update() -> Result<()> {
     super::ensure_disk_for_update(need).await?;
 
     println!("Downloading Scalattice setup v{latest_version}...");
+    on_progress("Downloading update.");
     let installer = download_setup(&latest_tag, &latest).await?;
-    super::wait_until_safe_to_apply().await?;
+    super::wait_until_safe_to_apply(on_progress).await?;
     println!("Installing update silently in the background…");
     // Drain flag is cleared by the new process; clear best-effort before exit.
     crate::state::end_update_drain();

@@ -677,6 +677,9 @@ pub fn live_cuda_free_vram_gb() -> Option<f64> {
 
 /// Live free VRAM (GiB) for every NVIDIA GPU nvidia-smi can see.
 /// Used by the supervisor at placement time (no `CUDA_VISIBLE_DEVICES`).
+///
+/// Cached briefly so warm invoke / placement paths do not spawn nvidia-smi on
+/// every call (often 50–300 ms each on Windows).
 pub fn live_cuda_free_vram_by_index() -> std::collections::HashMap<u32, f64> {
     #[cfg(target_os = "macos")]
     {
@@ -684,13 +687,31 @@ pub fn live_cuda_free_vram_by_index() -> std::collections::HashMap<u32, f64> {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        const TTL: Duration = Duration::from_millis(1500);
+        static CACHE: OnceLock<Mutex<Option<(Instant, std::collections::HashMap<u32, f64>)>>> =
+            OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((at, map)) = guard.as_ref() {
+                if at.elapsed() < TTL {
+                    return map.clone();
+                }
+            }
+        }
+        let mut fresh = std::collections::HashMap::new();
         for bin in nvidia_smi_bins() {
             let map = live_cuda_free_all_from(&bin);
             if !map.is_empty() {
-                return map;
+                fresh = map;
+                break;
             }
         }
-        std::collections::HashMap::new()
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), fresh.clone()));
+        }
+        fresh
     }
 }
 

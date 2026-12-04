@@ -145,6 +145,15 @@ if [[ -z "${CUDACXX:-}" && -x /usr/local/cuda/bin/nvcc ]]; then
 fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
+  # llama-cpp-sys hard_links shared libs into target/{profile,examples,deps}.
+  # Path::exists() is false for dangling symlinks, so a leftover
+  # examples/libggml.so -> missing target makes the build panic with EEXIST.
+  for d in target/release target/release/examples target/release/deps \
+           target/debug target/debug/examples target/debug/deps; do
+    [[ -d "$d" ]] || continue
+    find "$d" -maxdepth 1 \( -name 'libggml*' -o -name 'libllama*' \) \
+      \( -type l -o -type f \) -delete 2>/dev/null || true
+  done
   echo "==> cargo build --release --features gpu"
   cargo build --release --features gpu
 else

@@ -5,6 +5,7 @@ mod gguf_check;
 mod health;
 mod storage;
 mod sync;
+mod verify;
 mod vram_plan;
 
 pub use capacity::{

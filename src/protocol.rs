@@ -33,6 +33,31 @@ pub struct ModelWeights {
     pub download_via: Option<String>,
     #[serde(rename = "mirrorUrl", default)]
     pub mirror_url: Option<String>,
+    /// Lowercase hex SHA-256 of the primary GGUF when the catalog knows it.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// Parallel to companionFilenames: lowercase hex SHA-256 per companion (empty = unknown).
+    #[serde(default, rename = "companionSha256")]
+    pub companion_sha256: Vec<String>,
+}
+
+/// Cloud-owned runtime knobs (ready/pong). Older routers omit this.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct AgentRuntimePolicy {
+    /// How long the agent may wait for a cooperative cancel before hard-killing.
+    #[serde(rename = "cancelGraceMs", default)]
+    pub cancel_grace_ms: u64,
+}
+
+impl AgentRuntimePolicy {
+    pub fn cancel_grace(&self) -> std::time::Duration {
+        let ms = if self.cancel_grace_ms == 0 {
+            8_000
+        } else {
+            self.cancel_grace_ms.clamp(500, 60_000)
+        };
+        std::time::Duration::from_millis(ms)
+    }
 }
 
 /// One option a control can take. `value` is the text that selects it in a prompt
@@ -260,6 +285,8 @@ pub struct ReadyMessage {
     pub warm_slot_ids: Option<Vec<String>>,
     #[serde(default)]
     pub schedule: AgentSchedule,
+    #[serde(rename = "agentRuntimePolicy", default)]
+    pub agent_runtime_policy: Option<AgentRuntimePolicy>,
 }
 
 fn default_cpu_ram_headroom_gb() -> u32 {
@@ -294,6 +321,8 @@ pub struct PongMessage {
     pub warm_slot_ids: Option<Vec<String>>,
     #[serde(default)]
     pub schedule: AgentSchedule,
+    #[serde(rename = "agentRuntimePolicy", default)]
+    pub agent_runtime_policy: Option<AgentRuntimePolicy>,
     /// Omitted on older servers. Present (even empty) replaces server slot blocks.
     #[serde(rename = "blockedSlots", default)]
     pub blocked_slots: Option<Vec<BlockedSlotGroup>>,

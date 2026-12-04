@@ -36,12 +36,13 @@ pub async fn check_for_update() -> Result<UpdateCheckOutcome> {
     }
 }
 
-pub async fn install_latest_update() -> Result<()> {
+pub async fn install_latest_update(on_progress: &mut (dyn FnMut(&str) + Send)) -> Result<()> {
     let latest = fetch_latest_release().await?;
     let current = current_version().to_string();
     let update_available = compare_versions(&latest.version, &current) != Ordering::Equal;
     if !update_available {
         println!("Already on channel tip (v{current}).");
+        on_progress(&format!("Already on channel tip (v{current})."));
         return Ok(());
     }
     let info = UpdateInfo {
@@ -75,8 +76,9 @@ pub async fn install_latest_update() -> Result<()> {
             info.latest_version,
             macos_dmg_name()
         );
+        on_progress("Downloading update.");
         let dmg = download_macos_dmg(&info.latest_tag, &latest).await?;
-        super::wait_until_safe_to_apply().await?;
+        super::wait_until_safe_to_apply(on_progress).await?;
         println!("Installing update from signed DMG...");
         crate::state::end_update_drain();
         apply_macos_dmg_update(&dmg)?;
@@ -88,8 +90,9 @@ pub async fn install_latest_update() -> Result<()> {
             info.latest_version,
             unix_archive_name()?
         );
+        on_progress("Downloading update.");
         let staging = download_and_extract(&info.latest_tag, &latest).await?;
-        super::wait_until_safe_to_apply().await?;
+        super::wait_until_safe_to_apply(on_progress).await?;
         println!("Installing update...");
         crate::state::end_update_drain();
         apply_update(&staging)?;
