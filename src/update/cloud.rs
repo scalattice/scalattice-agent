@@ -1,6 +1,8 @@
 use super::{current_version, normalize_version};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
+use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
@@ -11,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 pub(crate) const CLOUD_RELEASE_BASE: &str = "https://scalattice.cloud/api/v1/agent/release";
 
 const MIN_RELEASE_BYTES: u64 = 512 * 1024;
-const DOWNLOAD_ATTEMPTS: u32 = 3;
+const DOWNLOAD_ATTEMPTS: u32 = 8;
 
 pub(crate) struct LatestRelease {
     pub tag: String,
@@ -140,6 +142,76 @@ pub(crate) async fn probe_release_asset_size(tag: &str, asset_name: &str) -> Opt
         .filter(|n| *n >= MIN_RELEASE_BYTES)
 }
 
+fn is_retryable_release_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}").to_ascii_lowercase();
+    if text.contains("404")
+        || text.contains("401")
+        || text.contains("403")
+        || text.contains("410")
+        || text.contains("checksum mismatch")
+        || text.contains("missing or invalid published sha-256")
+    {
+        return false;
+    }
+    text.contains("end of file")
+        || text.contains("error decoding response body")
+        || text.contains("error reading a body")
+        || text.contains("error sending request")
+        || text.contains("connection")
+        || text.contains("timed out")
+        || text.contains("timeout")
+        || text.contains("reset")
+        || text.contains("broken pipe")
+        || text.contains("unexpected eof")
+        || text.contains("stream error")
+        || text.contains("internal error")
+        || text.contains("temporarily")
+        || text.contains("network is unreachable")
+        || text.contains("502")
+        || text.contains("503")
+        || text.contains("504")
+        || text.contains("429")
+        || text.contains("incomplete download")
+        || text.contains("truncated download")
+}
+
+fn content_range_total(value: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+    let raw = value?.to_str().ok()?.trim();
+    let total = raw.split('/').nth(1)?.trim();
+    if total == "*" {
+        return None;
+    }
+    total.parse().ok()
+}
+
+async fn part_len(path: &Path) -> u64 {
+    tokio::fs::metadata(path)
+        .await
+        .ok()
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+async fn file_sha256_hex(path: &Path) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("open {} for checksum", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .with_context(|| format!("read {} for checksum", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 pub(crate) async fn download_release_asset(
     tag: &str,
     asset_name: &str,
@@ -157,13 +229,16 @@ pub(crate) async fn download_release_asset(
         match download_release_asset_once(&url, asset_name, dest, &expected).await {
             Ok(()) => return Ok(()),
             Err(err) => {
-                if attempt < DOWNLOAD_ATTEMPTS {
+                let retryable = is_retryable_release_error(&err);
+                if attempt < DOWNLOAD_ATTEMPTS && retryable {
                     eprintln!(
-                        "Download failed (attempt {attempt}/{DOWNLOAD_ATTEMPTS}): {err:#}. Retrying…"
+                        "Download failed (attempt {attempt}/{DOWNLOAD_ATTEMPTS}): {err:#}. Resuming…"
                     );
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 3)).await;
+                    continue;
                 }
-                last_err = Some(err);
-                tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 3)).await;
+                return Err(err);
             }
         }
     }
@@ -182,69 +257,102 @@ async fn download_release_asset_once(
             .context("create download directory")?;
     }
 
-    let client = release_download_client()?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("download asset from {url}"))?
-        .error_for_status()
-        .with_context(|| format!("asset download failed for {asset_name}"))?;
-
-    let total = response.content_length();
     let tmp = dest.with_file_name(format!(
         "{}.part",
         dest.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("download")
     ));
-    if tmp.exists() {
-        tokio::fs::remove_file(&tmp)
-            .await
-            .with_context(|| format!("remove stale {}", tmp.display()))?;
+
+    let client = release_download_client()?;
+    let existing = part_len(&tmp).await;
+    let mut request = client.get(url);
+    if existing > 0 {
+        request = request.header(RANGE, format!("bytes={existing}-"));
+        eprintln!("Resuming {asset_name} from {existing} bytes…");
     }
 
-    let mut file = tokio::fs::File::create(&tmp)
+    let response = request
+        .send()
         .await
-        .with_context(|| format!("create {}", tmp.display()))?;
-    let mut stream = response.bytes_stream();
-    let mut downloaded = 0u64;
-    let mut last_progress_mb = 0u64;
-    let mut hasher = Sha256::new();
+        .with_context(|| format!("download asset from {url}"))?;
+    let status = response.status();
 
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("read release asset chunk")?;
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        hasher.update(&chunk);
-        file.write_all(&chunk)
+    if status == StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
+        // Already complete according to the server — fall through to checksum.
+    } else if !status.is_success() {
+        let code = status.as_u16();
+        let body = response.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(180).collect();
+        bail!("asset download failed for {asset_name} (HTTP {code}) {snippet}");
+    } else {
+        let resume = existing > 0 && status == StatusCode::PARTIAL_CONTENT;
+        if existing > 0 && !resume {
+            eprintln!("Server ignored resume for {asset_name}; restarting from byte 0");
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        let start_at = if resume { existing } else { 0 };
+        let expected_total = if resume {
+            content_range_total(response.headers().get(CONTENT_RANGE)).or_else(|| {
+                response
+                    .content_length()
+                    .map(|n| start_at.saturating_add(n))
+            })
+        } else {
+            response.content_length()
+        };
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(resume)
+            .truncate(!resume)
+            .open(&tmp)
             .await
-            .context("write release asset chunk")?;
-        let mb = downloaded / (1024 * 1024);
-        if mb >= last_progress_mb + 5 {
-            last_progress_mb = mb;
-            if let Some(total) = total {
-                eprintln!("  … {mb} / {} MB", total / (1024 * 1024));
-            } else {
-                eprintln!("  … {mb} MB");
+            .with_context(|| format!("open {}", tmp.display()))?;
+        let mut stream = response.bytes_stream();
+        let mut written = start_at;
+        let mut last_progress_mb = written / (1024 * 1024);
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("read release asset chunk")?;
+            written = written.saturating_add(chunk.len() as u64);
+            file.write_all(&chunk)
+                .await
+                .context("write release asset chunk")?;
+            let mb = written / (1024 * 1024);
+            if mb >= last_progress_mb + 5 {
+                last_progress_mb = mb;
+                if let Some(total) = expected_total {
+                    eprintln!("  … {mb} / {} MB", total / (1024 * 1024));
+                } else {
+                    eprintln!("  … {mb} MB");
+                }
+            }
+        }
+        file.flush().await.context("flush release asset download")?;
+        drop(file);
+
+        if let Some(expected_len) = expected_total {
+            if written < expected_len {
+                bail!("incomplete download for {asset_name}: got {written} of {expected_len} bytes");
+            }
+            if written > expected_len {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                bail!(
+                    "download larger than expected for {asset_name}: got {written} of {expected_len} bytes"
+                );
             }
         }
     }
 
-    file.flush().await.context("flush release asset download")?;
-    drop(file);
-
+    let downloaded = part_len(&tmp).await;
     if downloaded < MIN_RELEASE_BYTES {
         tokio::fs::remove_file(&tmp).await.ok();
         bail!("download for {asset_name} looks too small ({downloaded} bytes)");
     }
-    if let Some(expected_len) = total {
-        if downloaded != expected_len {
-            tokio::fs::remove_file(&tmp).await.ok();
-            bail!("incomplete download for {asset_name}: got {downloaded} of {expected_len} bytes");
-        }
-    }
 
-    let actual = format!("{:x}", hasher.finalize());
+    let actual = file_sha256_hex(&tmp).await?;
     if actual != expected_sha256 {
         tokio::fs::remove_file(&tmp).await.ok();
         bail!("checksum mismatch for {asset_name}: expected {expected_sha256}, got {actual}");
@@ -269,8 +377,12 @@ async fn download_release_asset_once(
 
 fn release_download_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
+        // Long release tarballs routinely exceed HTTP/2 proxy idle limits; HTTP/1.1
+        // plus resume is much more reliable through Cloud → GitHub.
+        .http1_only()
         .connect_timeout(Duration::from_secs(60))
         .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
         .user_agent(format!("scalattice-agent/{}", current_version()))
         .build()
         .context("build HTTP client")

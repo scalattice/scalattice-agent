@@ -301,9 +301,20 @@ pub(crate) fn backend() -> Result<&'static LlamaBackend> {
         .map_err(|err| anyhow::anyhow!(err.clone()))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn generate_with_callback(
     config: &GenerateConfig,
+    on_token: impl FnMut(&str),
+) -> Result<GenerateOutput> {
+    generate_with_callback_cancellable(config, on_token, || false)
+}
+
+/// Same as [`generate_with_callback`], but stops promptly when `is_cancelled` is true
+/// so the worker can keep its warm model after a router `invoke_cancel`.
+pub fn generate_with_callback_cancellable(
+    config: &GenerateConfig,
     mut on_token: impl FnMut(&str),
+    mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<GenerateOutput> {
     let total_start = Instant::now();
     let backend = backend()?;
@@ -314,11 +325,18 @@ pub fn generate_with_callback(
         &config.pool,
         need_vision,
         |model, mtmd| {
+            if is_cancelled() {
+                anyhow::bail!("request_canceled");
+            }
             let ctx_tokens = config.n_ctx.max(1);
+            let threads = inference_thread_count(&config.pool);
             let mut ctx_params = LlamaContextParams::default()
                 .with_n_ctx(Some(
                     NonZeroU32::new(ctx_tokens).context("invalid default context size")?,
                 ))
+                .with_n_threads(threads)
+                .with_n_threads_batch(threads)
+                .with_n_ubatch(inference_ubatch(&config.pool))
                 .with_offload_kqv(config.offload_kqv);
             if should_disable_flash_attn(&config.pool) {
                 ctx_params = with_flash_attn_disabled(ctx_params);
@@ -396,6 +414,9 @@ pub fn generate_with_callback(
                 let mut i = 0usize;
                 super::progress::report("prefill", 0.0);
                 while i < n {
+                    if is_cancelled() {
+                        anyhow::bail!("request_canceled");
+                    }
                     batch.clear();
                     let end = (i + prefill_chunk).min(n);
                     super::progress::report("prefill", i as f32 / n.max(1) as f32);
@@ -433,6 +454,9 @@ pub fn generate_with_callback(
             }
 
             while generated < max_tokens as u32 {
+                if is_cancelled() {
+                    anyhow::bail!("request_canceled");
+                }
                 let token = sampler.sample(&ctx, sample_idx);
                 sampler.accept(token);
 
@@ -977,6 +1001,26 @@ pub(crate) fn should_attempt_tensor_parallel(pool: &VirtualCard, weight_gb: Opti
     let per_need = w / n + PER_GPU_OVERHEAD_GB;
     let tot_need = w + TOTAL_OVERHEAD_GB;
     min_v + 0.05 >= per_need && total + 0.05 >= tot_need
+}
+
+/// CPU threads for llama.cpp decode / batch. GPU-full barely uses them; offload,
+/// CPU slots, and KV-on-RAM paths do. Leave one logical core for the supervisor.
+fn inference_thread_count(pool: &VirtualCard) -> i32 {
+    let cores = crate::specs::cpu_logical_cores().max(1);
+    let capped = match pool.strategy {
+        PoolStrategy::CpuOnly => cores.clamp(2, 32),
+        _ => cores.saturating_sub(1).clamp(2, 16),
+    };
+    capped as i32
+}
+
+/// Micro-batch for prompt eval. Default llama.cpp ubatch is 512; matching n_batch
+/// on accelerator slots speeds long prefills without changing decode.
+fn inference_ubatch(pool: &VirtualCard) -> u32 {
+    match pool.strategy {
+        PoolStrategy::CpuOnly => 512,
+        _ => 2048,
+    }
 }
 
 /// llama.cpp CUDA Flash Attention abort()s on pre-Ampere (Turing GTX 16 / RTX 20,

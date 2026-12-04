@@ -51,16 +51,23 @@ pub async fn check_for_update() -> anyhow::Result<UpdateCheckOutcome> {
 }
 
 pub async fn install_latest_update() -> anyhow::Result<()> {
+    install_latest_update_with_progress(&mut |_| {}).await
+}
+
+pub async fn install_latest_update_with_progress(
+    on_progress: &mut (dyn FnMut(&str) + Send),
+) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
-        return windows::install_latest_update().await;
+        return windows::install_latest_update(on_progress).await;
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        return linux::install_latest_update().await;
+        return linux::install_latest_update(on_progress).await;
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
+        let _ = on_progress;
         anyhow::bail!("automatic updates are not supported on this platform");
     }
 }
@@ -136,15 +143,17 @@ pub(crate) async fn disk_need_for_asset(
 /// replacing the running agent. Refuses new claims while draining.
 ///
 /// Does not cancel work: better to delay the update than abandon a paid job.
-pub(crate) async fn wait_until_safe_to_apply() -> anyhow::Result<()> {
+pub(crate) async fn wait_until_safe_to_apply(
+    on_progress: &mut (dyn FnMut(&str) + Send),
+) -> anyhow::Result<()> {
     crate::state::begin_update_drain();
-    println!("Waiting for in-flight jobs to finish before applying update…");
     info!("update drain: waiting for in-flight jobs before apply/restart");
 
     let started = Instant::now();
     let mut last_log = Instant::now()
         .checked_sub(Duration::from_secs(60))
         .unwrap_or_else(Instant::now);
+    let mut announced_wait = false;
     // Cap wait so a wedged job cannot block updates forever; leave the download
     // staged and fail so a later retry can apply once the machine is idle.
     let max_wait = Duration::from_secs(2 * 60 * 60);
@@ -159,7 +168,20 @@ pub(crate) async fn wait_until_safe_to_apply() -> anyhow::Result<()> {
                 "update drain: idle; applying"
             );
             println!("No in-flight jobs — applying update.");
+            on_progress("Installing update.");
             return Ok(());
+        }
+        if !announced_wait {
+            announced_wait = true;
+            let notice = if !agent_ack {
+                "Waiting for the agent to acknowledge the update…".to_string()
+            } else if jobs > 0 {
+                format!("Waiting for {jobs} in-flight job(s) to finish…")
+            } else {
+                "Waiting for the agent to become idle…".to_string()
+            };
+            println!("{notice}");
+            on_progress(&notice);
         }
         if started.elapsed() >= max_wait {
             crate::state::end_update_drain();
@@ -177,17 +199,19 @@ pub(crate) async fn wait_until_safe_to_apply() -> anyhow::Result<()> {
                 waited_secs = started.elapsed().as_secs(),
                 "update drain: still waiting for jobs"
             );
-            if !agent_ack {
-                println!(
-                    "Waiting for the running agent to acknowledge update drain ({:.0}s)…",
+            let notice = if !agent_ack {
+                format!(
+                    "Waiting for the agent to acknowledge the update… ({:.0}s)",
                     started.elapsed().as_secs_f64()
-                );
+                )
             } else {
-                println!(
-                    "Still waiting for {jobs} in-flight job(s) before update ({:.0}s)…",
+                format!(
+                    "Waiting for {jobs} in-flight job(s) to finish… ({:.0}s)",
                     started.elapsed().as_secs_f64()
-                );
-            }
+                )
+            };
+            println!("{notice}");
+            on_progress(&notice);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }

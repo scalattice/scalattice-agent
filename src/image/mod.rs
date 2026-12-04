@@ -535,6 +535,8 @@ mod tests {
                 revision: "main".into(),
                 download_via: None,
                 mirror_url: None,
+                sha256: None,
+                companion_sha256: vec![],
             }),
             ..Default::default()
         }

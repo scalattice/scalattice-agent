@@ -487,6 +487,8 @@ pub struct Supervisor {
     metal_gpu_unreliable: Mutex<HashSet<String>>,
     /// Windows Job Object: closing this (or supervisor death) kills every slot worker.
     worker_job: crate::supervisor::worker_job::WorkerJob,
+    /// Cooperative-cancel wait before hard-kill (cloud `agentRuntimePolicy.cancelGraceMs`).
+    cancel_grace_ms: AtomicU64,
 }
 
 /// Give up only when the worker stops sending progress/token lines.
@@ -808,8 +810,10 @@ impl Supervisor {
         }
         let worker_job = crate::supervisor::worker_job::WorkerJob::create()
             .context("create slot-worker job object (orphan prevention)")?;
+        let worker_job = Arc::new(worker_job);
         let mut workers = HashMap::new();
         let mut unusable_slots = HashSet::new();
+        let mut spawn_futs = Vec::new();
         for slot in &plan.slots {
             if block_nvidia && slot_requires_nvidia_cuda(slot) {
                 warn!(
@@ -819,26 +823,37 @@ impl Supervisor {
                 unusable_slots.insert(slot.id.clone());
                 continue;
             }
-            match spawn_worker(slot, false, &worker_job).await {
+            let slot = slot.clone();
+            let worker_job = Arc::clone(&worker_job);
+            spawn_futs.push(async move {
+                let id = slot.id.clone();
+                let kind = slot.kind.clone();
+                let needs_nvidia = slot_requires_nvidia_cuda(&slot);
+                let outcome = spawn_worker(&slot, false, worker_job.as_ref()).await;
+                (id, kind, needs_nvidia, outcome)
+            });
+        }
+        for (id, kind, needs_nvidia, outcome) in futures_util::future::join_all(spawn_futs).await {
+            match outcome {
                 Ok(w) => {
                     if w.healthy {
-                        info!(slot = %slot.id, kind = %slot.kind, "slot worker ready");
+                        info!(slot = %id, kind = %kind, "slot worker ready");
                     } else {
-                        if slot_requires_nvidia_cuda(slot) {
+                        if needs_nvidia {
                             warn!(
-                                slot = %slot.id,
+                                slot = %id,
                                 "{}",
                                 crate::specs::accelerator_incompatible_message()
                             );
                         } else {
-                            warn!(slot = %slot.id, "graphics slot not started");
+                            warn!(slot = %id, "graphics slot not started");
                         }
-                        unusable_slots.insert(slot.id.clone());
+                        unusable_slots.insert(id.clone());
                     }
-                    workers.insert(slot.id.clone(), w);
+                    workers.insert(id, w);
                 }
                 Err(err) => {
-                    warn!(slot = %slot.id, error = %err, "failed to spawn slot worker");
+                    warn!(slot = %id, error = %err, "failed to spawn slot worker");
                 }
             }
         }
@@ -846,6 +861,9 @@ impl Supervisor {
             bail!("no compute slot workers started");
         }
         let ram_gb = crate::specs::detect_ram_gb().unwrap_or(16);
+        // All spawn tasks finished, so this should be the sole Arc owner.
+        let worker_job = Arc::try_unwrap(worker_job)
+            .map_err(|_| anyhow::anyhow!("worker job Arc still shared after parallel spawn"))?;
         Ok(Arc::new(Self {
             plan,
             devices: devices.to_vec(),
@@ -862,7 +880,21 @@ impl Supervisor {
             local_blocks: Mutex::new(HashMap::new()),
             metal_gpu_unreliable: Mutex::new(HashSet::new()),
             worker_job,
+            cancel_grace_ms: AtomicU64::new(8_000),
         }))
+    }
+
+    pub fn set_cancel_grace_ms(&self, ms: u64) {
+        let clamped = if ms == 0 {
+            8_000
+        } else {
+            ms.clamp(500, 60_000)
+        };
+        self.cancel_grace_ms.store(clamped, Ordering::Relaxed);
+    }
+
+    fn cancel_grace(&self) -> Duration {
+        Duration::from_millis(self.cancel_grace_ms.load(Ordering::Relaxed).max(500))
     }
 
     async fn metal_gpu_unreliable_for(&self, slot_id: &str) -> bool {
@@ -1035,6 +1067,10 @@ impl Supervisor {
 
     pub fn plan(&self) -> &ComputePlan {
         &self.plan
+    }
+
+    pub fn devices(&self) -> &[ComputeDevice] {
+        &self.devices
     }
 
     /// Devices for in-process tier-2.5 split: always **one** idle slot.
@@ -2071,77 +2107,85 @@ impl Supervisor {
             return Ok(false);
         }
 
-        let mut warmed_any = false;
-        for slot_id in targets {
-            let incoming_gb = warm_model_weight_mb(&runtime) as f64 / 1024.0;
-            let _mmap = self.lock_mmap_if_needed(incoming_gb).await;
+        // Warm idle targets concurrently. Each task still takes mmap_gate when
+        // RAM is tight, so low-memory boxes stay serialized at the mmap boundary.
+        let warmed = futures_util::future::join_all(targets.into_iter().map(|slot_id| {
+            let runtime = runtime.clone();
+            let this = self;
+            async move {
+                let incoming_gb = warm_model_weight_mb(&runtime) as f64 / 1024.0;
+                let _mmap = this.lock_mmap_if_needed(incoming_gb).await;
 
-            let mut workers = self.workers.lock().await;
-            let Some(worker) = workers.get_mut(&slot_id) else {
-                continue;
-            };
-            if worker.busy || !worker.healthy {
-                continue;
-            }
-            // Already resident: keep it. Do not chase a different preference.
-            if !worker.loaded_models.is_empty() {
-                warmed_any = true;
-                continue;
-            }
-            worker.busy = true;
-            drop(workers);
-
-            let mut worker = {
-                let mut workers = self.workers.lock().await;
-                match workers.remove(&slot_id) {
-                    Some(w) => w,
-                    None => continue,
-                }
-            };
-            let pid = worker.child.id();
-            self.mark_checkout(
-                &slot_id,
-                &format!("warm:{slot_id}"),
-                pid,
-                worker.loaded_models.clone(),
-            )
-            .await;
-            let req_id = next_req_id();
-            let outcome = worker_rpc(
-                &mut worker,
-                WorkerRequest::Warm {
-                    id: req_id,
-                    runtime_model: runtime.clone(),
-                },
-            )
-            .await;
-            match &outcome {
-                Ok(WorkerResponse::Ok { .. }) => {
-                    if !worker.loaded_models.iter().any(|m| m == &runtime) {
-                        worker.loaded_models.push(runtime.clone());
+                {
+                    let mut workers = this.workers.lock().await;
+                    let Some(worker) = workers.get_mut(&slot_id) else {
+                        return false;
+                    };
+                    if worker.busy || !worker.healthy {
+                        return false;
                     }
-                    warmed_any = true;
-                    crate::models::clear_preload_backoff(&runtime);
-                    info!(slot = %slot_id, model = %runtime, "preloaded model on slot");
+                    // Already resident: keep it. Do not chase a different preference.
+                    if !worker.loaded_models.is_empty() {
+                        return true;
+                    }
+                    worker.busy = true;
                 }
-                Ok(WorkerResponse::Error { error, .. }) => {
-                    warn!(slot = %slot_id, model = %runtime, error = %error, "preload failed");
-                    // Fail-fast backoff so 12s warm heartbeats cannot loop forever on
-                    // insufficient_vram (fleet: DESKTOP-SJVL4OL).
-                    let _ = crate::models::handle_weight_load_failure(
-                        &runtime,
-                        &anyhow::anyhow!("{error}"),
-                    );
+
+                let mut worker = {
+                    let mut workers = this.workers.lock().await;
+                    match workers.remove(&slot_id) {
+                        Some(w) => w,
+                        None => return false,
+                    }
+                };
+                let pid = worker.child.id();
+                this.mark_checkout(
+                    &slot_id,
+                    &format!("warm:{slot_id}"),
+                    pid,
+                    worker.loaded_models.clone(),
+                )
+                .await;
+                let req_id = next_req_id();
+                let outcome = worker_rpc(
+                    &mut worker,
+                    WorkerRequest::Warm {
+                        id: req_id,
+                        runtime_model: runtime.clone(),
+                    },
+                )
+                .await;
+                let mut warmed_slot = false;
+                match &outcome {
+                    Ok(WorkerResponse::Ok { .. }) => {
+                        if !worker.loaded_models.iter().any(|m| m == &runtime) {
+                            worker.loaded_models.push(runtime.clone());
+                        }
+                        warmed_slot = true;
+                        crate::models::clear_preload_backoff(&runtime);
+                        info!(slot = %slot_id, model = %runtime, "preloaded model on slot");
+                    }
+                    Ok(WorkerResponse::Error { error, .. }) => {
+                        warn!(slot = %slot_id, model = %runtime, error = %error, "preload failed");
+                        // Fail-fast backoff so 12s warm heartbeats cannot loop forever on
+                        // insufficient_vram (fleet: DESKTOP-SJVL4OL).
+                        let _ = crate::models::handle_weight_load_failure(
+                            &runtime,
+                            &anyhow::anyhow!("{error}"),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(slot = %slot_id, error = %err, "preload rpc failed");
+                        let _ = crate::models::handle_weight_load_failure(&runtime, err);
+                    }
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    warn!(slot = %slot_id, error = %err, "preload rpc failed");
-                    let _ = crate::models::handle_weight_load_failure(&runtime, err);
-                }
+                this.return_worker(slot_id, worker).await;
+                warmed_slot
             }
-            self.return_worker(slot_id, worker).await;
-        }
-        Ok(warmed_any)
+        }))
+        .await;
+        Ok(warmed.into_iter().any(|w| w))
     }
 
     pub async fn invoke(
@@ -3172,6 +3216,7 @@ impl Supervisor {
             },
             on_delta,
             cancel,
+            self.cancel_grace(),
         )
         .await;
 
@@ -3335,6 +3380,7 @@ impl Supervisor {
             },
             on_delta,
             cancel,
+            self.cancel_grace(),
         )
         .await;
 
@@ -3578,6 +3624,7 @@ async fn worker_rpc_invoke_cancellable(
     req: WorkerRequest,
     mut on_delta: Option<&mut Box<dyn FnMut(String) + Send>>,
     cancel: &JobCancel,
+    cancel_grace: Duration,
 ) -> Result<(String, u32, u32, InvokeTimings, Vec<String>)> {
     let expect_id = request_id(&req);
     let mut line = serde_json::to_string(&req)?;
@@ -3642,11 +3689,70 @@ async fn worker_rpc_invoke_cancellable(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                info!(slot = %worker.spec.id, "killing worker for canceled invoke");
-                let _ = worker.child.kill().await;
-                let _ = worker.child.wait().await;
-                worker.healthy = false;
-                bail!("request_canceled");
+                // Prefer cooperative cancel so the warm model stays resident.
+                // Hard-kill only if the worker ignores Cancel (stuck in native code).
+                info!(slot = %worker.spec.id, "requesting cooperative cancel");
+                let mut cancel_line = serde_json::to_string(&WorkerRequest::Cancel {
+                    id: expect_id.clone(),
+                })?;
+                cancel_line.push('\n');
+                let _ = write_worker_request(worker, cancel_line.as_bytes()).await;
+                let soft_deadline = Instant::now() + cancel_grace;
+                loop {
+                    if Instant::now() >= soft_deadline {
+                        warn!(
+                            slot = %worker.spec.id,
+                            grace_ms = cancel_grace.as_millis(),
+                            "cooperative cancel timed out; killing worker"
+                        );
+                        let _ = worker.child.kill().await;
+                        let _ = worker.child.wait().await;
+                        worker.healthy = false;
+                        bail!("request_canceled");
+                    }
+                    buf.clear();
+                    let wait = soft_deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(50));
+                    match tokio::time::timeout(wait, worker.reader.read_line(&mut buf)).await {
+                        Ok(Ok(0)) => {
+                            worker.healthy = false;
+                            bail!("request_canceled");
+                        }
+                        Ok(Ok(_)) => {
+                            let Some(resp) = try_parse_worker_response(&buf) else {
+                                continue;
+                            };
+                            match resp {
+                                WorkerResponse::Error { id, error }
+                                    if id == expect_id
+                                        && error.to_ascii_lowercase().contains("request_canceled") =>
+                                {
+                                    bail!("request_canceled");
+                                }
+                                WorkerResponse::Error { id, .. } if id == expect_id => {
+                                    bail!("request_canceled");
+                                }
+                                WorkerResponse::Result { id, .. } if id == expect_id => {
+                                    // Race: finished just as we cancelled.
+                                    bail!("request_canceled");
+                                }
+                                WorkerResponse::Delta { id, .. }
+                                | WorkerResponse::Progress { id, .. }
+                                    if id == expect_id =>
+                                {
+                                    // Still winding down.
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(Err(_)) => {
+                            worker.healthy = false;
+                            bail!("request_canceled");
+                        }
+                        Err(_) => continue,
+                    }
+                }
             }
             n = worker.reader.read_line(&mut buf) => {
                 let n = match n {
@@ -3762,6 +3868,7 @@ fn request_id(req: &WorkerRequest) -> String {
         | WorkerRequest::Warm { id, .. }
         | WorkerRequest::Invoke { id, .. }
         | WorkerRequest::Evict { id }
+        | WorkerRequest::Cancel { id }
         | WorkerRequest::Health { id }
         | WorkerRequest::Shutdown { id } => id.clone(),
     }

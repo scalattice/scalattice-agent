@@ -1,17 +1,22 @@
 use super::ipc::{WorkerBootConfig, WorkerRequest, WorkerResponse};
 use crate::compute_pool::{apply_slot_backend_visibility, PoolStrategy};
 use crate::llm::{
-    evict_all, generate_with_callback, init_backend, list_gpu_resident_runtime_models, preload_model,
-    GenerateConfig,
+    evict_all, generate_with_callback_cancellable, init_backend, list_gpu_resident_runtime_models,
+    preload_model, GenerateConfig,
 };
 use crate::models::resolve_model_gguf;
 use crate::protocol::InvokeTimings;
 use anyhow::{Context, Result};
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::{info, warn};
+
+/// Set when the supervisor sends Cancel for the active invoke request id.
+static INVOKE_CANCEL: AtomicBool = AtomicBool::new(false);
+static ACTIVE_INVOKE_ID: Mutex<Option<String>> = Mutex::new(None);
 
 /// Entry point for `scalattice-agent worker`: owns one slot's llama backend.
 pub fn run_worker(config_json: &str) -> Result<()> {
@@ -50,28 +55,53 @@ pub fn run_worker(config_json: &str) -> Result<()> {
     }
 
     let busy = Arc::new(AtomicBool::new(false));
-    let stdin = std::io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut stdout = std::io::stdout();
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line).context("worker stdin read")?;
-        if n == 0 {
-            break;
-        }
-        let req: WorkerRequest = match serde_json::from_str(line.trim()) {
-            Ok(r) => r,
-            Err(err) => {
-                let resp = WorkerResponse::Error {
-                    id: "unknown".into(),
-                    error: format!("bad request: {err}"),
-                };
-                write_response(&mut stdout, &resp)?;
+    let (tx, rx) = mpsc::sync_channel::<WorkerRequest>(4);
+    // Dedicated stdin reader so Cancel can arrive while invoke is blocked in llama.cpp.
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if n == 0 {
+                break;
+            }
+            let req: WorkerRequest = match serde_json::from_str(line.trim()) {
+                Ok(r) => r,
+                Err(err) => {
+                    let mut out = std::io::stdout();
+                    let resp = WorkerResponse::Error {
+                        id: "unknown".into(),
+                        error: format!("bad request: {err}"),
+                    };
+                    let _ = write_response(&mut out, &resp);
+                    continue;
+                }
+            };
+            if let WorkerRequest::Cancel { id } = &req {
+                let active = ACTIVE_INVOKE_ID.lock().ok().and_then(|g| g.clone());
+                if active.as_deref() == Some(id.as_str()) {
+                    INVOKE_CANCEL.store(true, Ordering::Release);
+                    info!(id = %id, "cooperative cancel accepted");
+                } else {
+                    // Stale cancel for a finished job — ignore quietly.
+                    debug_stale_cancel(id);
+                }
                 continue;
             }
-        };
+            if tx.send(req).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut stdout = std::io::stdout();
+    while let Ok(req) = rx.recv() {
         let req_id = request_id(&req);
         match handle_request(&boot, req, &busy, &mut stdout) {
             Ok(()) => {}
@@ -87,12 +117,17 @@ pub fn run_worker(config_json: &str) -> Result<()> {
     Ok(())
 }
 
+fn debug_stale_cancel(id: &str) {
+    tracing::debug!(id = %id, "cancel for inactive invoke ignored");
+}
+
 fn request_id(req: &WorkerRequest) -> String {
     match req {
         WorkerRequest::Ping { id }
         | WorkerRequest::Warm { id, .. }
         | WorkerRequest::Invoke { id, .. }
         | WorkerRequest::Evict { id }
+        | WorkerRequest::Cancel { id }
         | WorkerRequest::Health { id }
         | WorkerRequest::Shutdown { id } => id.clone(),
     }
@@ -125,6 +160,10 @@ fn handle_request(
         }
         WorkerRequest::Evict { id } => {
             evict_all();
+            write_response(stdout, &WorkerResponse::Ok { id })
+        }
+        WorkerRequest::Cancel { id } => {
+            // Handled on the stdin thread; should not reach here.
             write_response(stdout, &WorkerResponse::Ok { id })
         }
         WorkerRequest::Health { id } => write_response(
@@ -173,6 +212,10 @@ fn handle_request(
             selection,
         } => {
             busy.store(true, Ordering::Relaxed);
+            INVOKE_CANCEL.store(false, Ordering::Release);
+            if let Ok(mut guard) = ACTIVE_INVOKE_ID.lock() {
+                *guard = Some(id.clone());
+            }
             let result = run_invoke(
                 boot,
                 &id,
@@ -189,6 +232,10 @@ fn handle_request(
                 selection,
                 stdout,
             );
+            if let Ok(mut guard) = ACTIVE_INVOKE_ID.lock() {
+                *guard = None;
+            }
+            INVOKE_CANCEL.store(false, Ordering::Release);
             busy.store(false, Ordering::Relaxed);
             result
         }
@@ -267,20 +314,24 @@ fn run_invoke(
                 selection,
             };
             crate::llm::report_work_progress("start", 0.0);
-            generate_with_callback(&config, |piece| {
-                if piece.is_empty() {
-                    return;
-                }
-                if stream {
-                    let _ = write_response(
-                        stdout,
-                        &WorkerResponse::Delta {
-                            id: job_id.clone(),
-                            text: piece.to_string(),
-                        },
-                    );
-                }
-            })
+            generate_with_callback_cancellable(
+                &config,
+                |piece| {
+                    if piece.is_empty() {
+                        return;
+                    }
+                    if stream {
+                        let _ = write_response(
+                            stdout,
+                            &WorkerResponse::Delta {
+                                id: job_id.clone(),
+                                text: piece.to_string(),
+                            },
+                        );
+                    }
+                },
+                || INVOKE_CANCEL.load(Ordering::Acquire),
+            )
         },
     );
 
@@ -301,12 +352,15 @@ fn run_invoke(
                 loaded_models: list_gpu_resident_runtime_models(),
             },
         ),
-        Err(err) => write_response(
-            stdout,
-            &WorkerResponse::Error {
-                id: id.to_string(),
-                error: format!("{err:#}"),
-            },
-        ),
+        Err(err) => {
+            let detail = format!("{err:#}");
+            write_response(
+                stdout,
+                &WorkerResponse::Error {
+                    id: id.to_string(),
+                    error: detail,
+                },
+            )
+        }
     }
 }

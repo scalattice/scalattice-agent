@@ -2,6 +2,7 @@ use crate::models::storage::{
     catalog_model_weights_ready, ensure_model_dir, is_manifest_weight_file, target_gguf_path,
     weight_filenames,
 };
+use crate::models::verify::{expected_sha_for_repo_path, verify_file_sha256};
 use crate::protocol::{CatalogModel, ModelWeights};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
@@ -283,6 +284,38 @@ fn weights_download_complete(runtime_model: &str, weights: &ModelWeights) -> boo
     })
 }
 
+async fn verify_downloaded_weight(
+    runtime_model: &str,
+    weights: &ModelWeights,
+    repo_path: &str,
+) -> Result<()> {
+    let dest = target_gguf_path(runtime_model, repo_path);
+    let expected = expected_sha_for_repo_path(weights, repo_path);
+    verify_file_sha256(&dest, expected.as_deref())
+        .await
+        .with_context(|| format!("verify downloaded weight {repo_path}"))
+}
+
+async fn cached_weights_verified(runtime_model: &str, weights: &ModelWeights) -> bool {
+    if !weights_download_complete(runtime_model, weights) {
+        return false;
+    }
+    for repo_path in weight_filenames(weights) {
+        let dest = target_gguf_path(runtime_model, repo_path);
+        let expected = expected_sha_for_repo_path(weights, repo_path);
+        if let Err(err) = verify_file_sha256(&dest, expected.as_deref()).await {
+            warn!(
+                runtime_model = %runtime_model,
+                file = %repo_path,
+                error = %err,
+                "cached weight failed digest check; will re-download"
+            );
+            return false;
+        }
+    }
+    true
+}
+
 async fn download_hf_file(
     runtime_model: &str,
     weights: &ModelWeights,
@@ -291,7 +324,12 @@ async fn download_hf_file(
 ) -> Result<()> {
     let dest = target_gguf_path(runtime_model, repo_path);
     if is_manifest_weight_file(runtime_model, &dest) {
-        return Ok(());
+        if verify_downloaded_weight(runtime_model, weights, repo_path)
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
     }
     if dest.exists() {
         let _ = tokio::fs::remove_file(&dest).await;
@@ -312,12 +350,13 @@ async fn download_hf_file(
     );
 
     info!("downloading {} -> {}", weights.repo.trim(), dest.display());
-    stream_url_to_file(&url, &dest, token).await
+    stream_url_to_file(&url, &dest, token).await?;
+    verify_downloaded_weight(runtime_model, weights, repo_path).await
 }
 
 async fn download_mirror_file(
     runtime_model: &str,
-    _weights: &ModelWeights,
+    weights: &ModelWeights,
     repo_path: &str,
     mirror_url: &str,
     agent_token: &str,
@@ -325,7 +364,12 @@ async fn download_mirror_file(
     assert_allowed_mirror_url(mirror_url)?;
     let dest = target_gguf_path(runtime_model, repo_path);
     if is_manifest_weight_file(runtime_model, &dest) {
-        return Ok(());
+        if verify_downloaded_weight(runtime_model, weights, repo_path)
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
     }
     if dest.exists() {
         let _ = tokio::fs::remove_file(&dest).await;
@@ -333,7 +377,8 @@ async fn download_mirror_file(
 
     ensure_model_dir(runtime_model).context("create model cache directory")?;
     info!("downloading from Scalattice mirror -> {}", dest.display());
-    stream_url_to_file(mirror_url, &dest, Some(agent_token)).await
+    stream_url_to_file(mirror_url, &dest, Some(agent_token)).await?;
+    verify_downloaded_weight(runtime_model, weights, repo_path).await
 }
 
 pub async fn download_hf_gguf(
@@ -348,7 +393,7 @@ pub async fn download_hf_gguf(
         bail!("incomplete Hugging Face weights manifest");
     }
 
-    if weights_download_complete(runtime_model, weights) {
+    if cached_weights_verified(runtime_model, weights).await {
         info!("model already cached for {runtime_model}");
         return Ok(());
     }
@@ -368,14 +413,18 @@ async fn download_mirror_gguf(
     weights: &ModelWeights,
     agent_token: &str,
 ) -> Result<()> {
-    if weights_download_complete(runtime_model, weights) {
+    if cached_weights_verified(runtime_model, weights).await {
         info!("model already cached for {runtime_model}");
         return Ok(());
     }
 
     for repo_path in weight_filenames(weights) {
         let dest = target_gguf_path(runtime_model, repo_path);
-        if is_manifest_weight_file(runtime_model, &dest) {
+        if is_manifest_weight_file(runtime_model, &dest)
+            && verify_downloaded_weight(runtime_model, weights, repo_path)
+                .await
+                .is_ok()
+        {
             continue;
         }
         let mirror_url = mirror_url_for_filename(weights, repo_path)
@@ -399,6 +448,8 @@ fn write_manifest(runtime_model: &str, weights: &ModelWeights) -> Result<()> {
         "revision": weights.revision,
         "downloadVia": weights.download_via,
         "mirrorUrl": weights.mirror_url,
+        "sha256": weights.sha256,
+        "companionSha256": weights.companion_sha256,
     });
     let path = dir.join("manifest.json");
     std::fs::write(path, serde_json::to_vec_pretty(&manifest)?)?;
@@ -414,15 +465,15 @@ pub async fn download_catalog_model(
     let Some(weights) = model.weights.as_ref() else {
         return Ok(());
     };
-    if catalog_model_weights_ready(model) {
-        info!(
-            "model already cached for {}",
-            if model.runtime_model.trim().is_empty() {
-                model.model_id.as_str()
-            } else {
-                model.runtime_model.as_str()
-            }
-        );
+    let runtime_for_ready = if model.runtime_model.trim().is_empty() {
+        model.model_id.as_str()
+    } else {
+        model.runtime_model.as_str()
+    };
+    if catalog_model_weights_ready(model)
+        && crate::models::verify::catalog_weight_digests_ok(runtime_for_ready, weights).await
+    {
+        info!("model already cached for {runtime_for_ready}");
         return Ok(());
     }
     crate::specs::refresh_disk_full_flag();

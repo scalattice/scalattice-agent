@@ -99,6 +99,8 @@ struct SessionState {
     /// Cloud one-message WS ceiling from ready/pong (`maxWsMessageBytes`).
     /// Used before sending large tier-2.5 state blobs.
     cloud_ws_max_bytes: u64,
+    /// Cloud-owned runtime knobs (cancel grace, …).
+    runtime_policy: crate::protocol::AgentRuntimePolicy,
     job_state: JobState,
     active_job_id: Option<String>,
     active_model_id: Option<String>,
@@ -160,6 +162,7 @@ impl SessionState {
             max_completion_tokens: 1024,
             cpu_ram_headroom_gb: crate::models::DEFAULT_CPU_RAM_HEADROOM_GB,
             cloud_ws_max_bytes: WS_DEFAULT_CLOUD_MAX_BYTES,
+            runtime_policy: crate::protocol::AgentRuntimePolicy::default(),
             job_state: JobState::Idle,
             active_job_id: None,
             active_model_id: None,
@@ -777,6 +780,16 @@ impl SessionState {
         out.sort();
         out.dedup();
         out
+    }
+
+    fn apply_runtime_policy(&mut self, policy: Option<&crate::protocol::AgentRuntimePolicy>) {
+        let Some(policy) = policy else {
+            return;
+        };
+        self.runtime_policy = policy.clone();
+        if let Some(supervisor) = self.supervisor.as_ref() {
+            supervisor.set_cancel_grace_ms(self.runtime_policy.cancel_grace().as_millis() as u64);
+        }
     }
 
     fn apply_compute_devices(&mut self, devices: &[ComputeDevicePolicy]) {
@@ -1412,6 +1425,13 @@ async fn run_agent_session(
     let state = Arc::new(Mutex::new(SessionState::new()));
     {
         let mut guard = state.lock().await;
+        // Seed policy from the live supervisor so the first `ready` compute_devices
+        // push does not force a full worker rebuild when nothing actually changed.
+        guard.compute_policy = supervisor
+            .devices()
+            .iter()
+            .map(|d| (d.id.clone(), true))
+            .collect();
         guard.supervisor = Some(supervisor.clone());
         guard.supervisor_slot = Some(supervisor_slot);
     }
@@ -2053,6 +2073,7 @@ async fn handle_server_message(
                         guard.apply_max_completion_tokens(ready.max_completion_tokens);
                         guard.cpu_ram_headroom_gb = ready.cpu_ram_headroom_gb;
                         guard.apply_cloud_ws_max_bytes(ready.max_ws_message_bytes);
+                        guard.apply_runtime_policy(ready.agent_runtime_policy.as_ref());
                         // Catalog before policy: policy sync reads the catalog.
                         guard.catalog = ready.catalog.clone();
                         let cancelled = guard.apply_model_policy(&ready.enabled_models);
@@ -2077,20 +2098,22 @@ async fn handle_server_message(
                         };
                         wait_flag
                     };
-                    if let Some(flag) = cancelled_install {
-                        wait_for_catalog_sync_idle(&flag).await;
-                    }
-                    {
-                        let mut guard = state.lock().await;
-                        guard.sync_model_weights(hf_token, &config.token);
-                        guard.persist_local_state();
-                    }
-                    // Register immediately so the session stays alive; restart workers
-                    // and warm in the background (can take tens of seconds).
+                    // Register immediately so the session stays alive. Catalog cancel
+                    // wait + weight sync + warm run in the background so this WS
+                    // select branch cannot stall heartbeats for up to 90s.
                     send_register_message(state, write).await?;
                     let state_bg = state.clone();
                     let write_bg = write.clone();
+                    let token_bg = config.token.clone();
                     tokio::spawn(async move {
+                        if let Some(flag) = cancelled_install {
+                            wait_for_catalog_sync_idle(&flag).await;
+                        }
+                        {
+                            let mut guard = state_bg.lock().await;
+                            guard.sync_model_weights(hf_token, &token_bg);
+                            guard.persist_local_state();
+                        }
                         refresh_disk_inventory(&state_bg).await;
                         refresh_slot_cache(&state_bg).await;
                         // A reconnect that killed a live job must not immediately mmap
@@ -2237,6 +2260,7 @@ async fn handle_server_message(
                                 guard.apply_catalog(catalog, pong.cpu_ram_headroom_gb);
                             }
                             guard.apply_cloud_ws_max_bytes(pong.max_ws_message_bytes);
+                            guard.apply_runtime_policy(pong.agent_runtime_policy.as_ref());
                             let cancelled_policy = guard.apply_model_policy(&pong.enabled_models);
                             let cancelled_purge =
                                 guard.cancel_installs_for_purge(&pong.purge_models);
@@ -2265,17 +2289,26 @@ async fn handle_server_message(
                             };
                             (transition, wait_sync)
                         };
-                        if let Some(flag) = wait_sync {
-                            wait_for_catalog_sync_idle(&flag).await;
-                        }
                         let trash = {
                             let mut guard = state.lock().await;
                             let trash = guard.apply_purge_models(&pong.purge_models);
-                                guard.sync_model_weights(hf_token, &config.token);
+                            if wait_sync.is_none() {
+                                guard.sync_model_weights(hf_token.clone(), &config.token);
+                            }
                             guard.tick_vram_lifecycle();
                             guard.persist_local_state();
                             trash
                         };
+                        if let Some(flag) = wait_sync {
+                            let state_sync = state.clone();
+                            let token_sync = config.token.clone();
+                            tokio::spawn(async move {
+                                wait_for_catalog_sync_idle(&flag).await;
+                                let mut guard = state_sync.lock().await;
+                                guard.sync_model_weights(hf_token, &token_sync);
+                                guard.persist_local_state();
+                            });
+                        }
                         spawn_delete_staged_dirs(trash);
                         // Apply server warm plan on each pong (slot targets arrive after register).
                         // Never await warm on the WS select task — preload can take minutes.
@@ -3184,8 +3217,30 @@ async fn respond_invoke(
             guard.active_model_id = None;
             guard.vram_lifecycle.on_job_finished();
         }
+        // Restore idle capacity immediately so platform views catch up before the
+        // next 12s heartbeat. Router routing uses its own slot reservations; this
+        // helps backend/admin/stipend views that still read idleSlots / slots[].
+        if let Some(supervisor) = guard.supervisor.clone() {
+            drop(guard);
+            let idle = supervisor.idle_slot_ids().await.len() as u32;
+            let mut guard = state.lock().await;
+            guard.cached_idle_slots = idle;
+        }
     }
     job_lease.disarm();
+    // Debounced job-end heartbeat so platform slot busy flags clear promptly
+    // without stacking on the per-token WS path (router drops heartbeats <3s apart).
+    {
+        let state_hb = state.clone();
+        let write_hb = write.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3200)).await;
+            refresh_slot_cache(&state_hb).await;
+            if let Err(err) = send_heartbeat(&state_hb, &write_hb).await {
+                debug!("job-end heartbeat failed: {err:#}");
+            }
+        });
+    }
     result
 }
 
@@ -3788,6 +3843,8 @@ mod image_purge_tests {
                 revision: "main".into(),
                 download_via: None,
                 mirror_url: None,
+                sha256: None,
+                companion_sha256: vec![],
             }),
             ..Default::default()
         }

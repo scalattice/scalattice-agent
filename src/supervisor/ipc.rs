@@ -49,6 +49,10 @@ pub enum WorkerRequest {
     Evict {
         id: String,
     },
+    /// Abort an in-flight invoke without killing the worker process.
+    Cancel {
+        id: String,
+    },
     Health {
         id: String,
     },

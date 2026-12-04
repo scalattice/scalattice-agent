@@ -60,6 +60,9 @@ pub fn init_mtmd_for_model(
     let mut params = MtmdContextParams::default();
     params.use_gpu = !matches!(pool.strategy, PoolStrategy::CpuOnly);
     params.print_timings = false;
+    params.n_threads = crate::specs::cpu_logical_cores()
+        .saturating_sub(1)
+        .clamp(2, 16) as i32;
     // Qwen3-VL metadata allows 8 visual tokens (a 1×1 debug tile → 3×3 grid).
     // llama.cpp's Qwen3 graph assumes an even patch grid after 2×2 merge; the
     // 1×1 health-check PNG aborted the Metal worker ("closed stdout").

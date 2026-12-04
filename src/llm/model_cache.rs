@@ -503,7 +503,9 @@ pub fn with_loaded_weights<R>(
         .get(&key)
         .context("model missing immediately after cache insert")?
         .load_tier;
-    let mut labels = load_candidate_labels(pool, model_path).unwrap_or_default();
+    // Labels need nvidia-smi / placement probes — only build them on the OOM
+    // retry path so warm cache hits stay off the TTFT critical path.
+    let mut labels: Vec<&'static str> = Vec::new();
     let mut oom_hops = 0u8;
 
     if need_vision {
@@ -525,6 +527,9 @@ pub fn with_loaded_weights<R>(
                 if is_vocab_zero_collapse(&err) || is_gpu_decode_failure(&err) =>
             {
                 oom_hops += 1;
+                if labels.is_empty() {
+                    labels = load_candidate_labels(pool, model_path).unwrap_or_default();
+                }
                 let failed = labels.get(load_tier).copied().unwrap_or("gpu-full");
                 let reason = if is_vocab_zero_collapse(&err) {
                     "GPU decode collapsed"

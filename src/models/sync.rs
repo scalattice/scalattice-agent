@@ -36,7 +36,21 @@ pub fn spawn_catalog_sync(
             }
             let runtime_model = runtime_model_id(&model);
             if catalog_model_weights_ready(&model) {
-                continue;
+                let digests_ok = match model.weights.as_ref() {
+                    Some(weights) => {
+                        crate::models::verify::catalog_weight_digests_ok(runtime_model, weights)
+                            .await
+                    }
+                    None => true,
+                };
+                if digests_ok {
+                    continue;
+                }
+                warn!(
+                    model_id = %model.model_id,
+                    runtime_model = %runtime_model,
+                    "cached weights failed catalog digest check; re-downloading"
+                );
             }
             if !enabled_model_ids.contains(&model.model_id) {
                 let runtime_model = runtime_model_id(&model);

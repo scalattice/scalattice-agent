@@ -39,6 +39,8 @@ enum UpdateWorkerCmd {
 enum UpdateWorkerMsg {
     Checked(UpdateCheckOutcome),
     CheckFailed(String),
+    InstallProgress(String),
+    InstallFinished,
     InstallFailed(String),
 }
 
@@ -86,8 +88,21 @@ fn spawn_update_worker() -> (
                     }
                 },
                 UpdateWorkerCmd::Install => {
-                    if let Err(err) = rt.block_on(update::install_latest_update()) {
-                        let _ = msg_tx.send(UpdateWorkerMsg::InstallFailed(err.to_string()));
+                    let progress_tx = msg_tx.clone();
+                    let mut on_progress = move |msg: &str| {
+                        let _ = progress_tx
+                            .send(UpdateWorkerMsg::InstallProgress(msg.to_string()));
+                    };
+                    match rt.block_on(update::install_latest_update_with_progress(
+                        &mut on_progress,
+                    )) {
+                        Ok(()) => {
+                            let _ = msg_tx.send(UpdateWorkerMsg::InstallFinished);
+                        }
+                        Err(err) => {
+                            let _ =
+                                msg_tx.send(UpdateWorkerMsg::InstallFailed(err.to_string()));
+                        }
                     }
                 }
             }
@@ -248,6 +263,7 @@ fn run_tray_ui_inner(force: bool, open: bool) -> Result<()> {
         WINDOW_TITLE,
         options,
         Box::new(move |cc| {
+            configure_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(scalattice_visuals());
             Ok(Box::new(TrayApp::new(
                 event_rx,
@@ -519,8 +535,7 @@ impl TrayApp {
             return;
         }
         self.update_busy = true;
-        self.update_notice =
-            "Downloading update… will wait for jobs to finish, then restart.".to_string();
+        self.update_notice = "Downloading update.".to_string();
         self.clear_action_message();
         let _ = self.update_cmd_tx.send(UpdateWorkerCmd::Install);
     }
@@ -578,6 +593,22 @@ impl TrayApp {
                     let _ = self.settings.save();
                     self.update_notice = format!("Update check failed: {err}");
                     self.schedule_next_update_check();
+                }
+                UpdateWorkerMsg::InstallProgress(notice) => {
+                    self.update_notice = notice;
+                    ctx.request_repaint();
+                }
+                UpdateWorkerMsg::InstallFinished => {
+                    // Successful installs usually replace/exit this process.
+                    // If we are still here (already on tip, or apply deferred),
+                    // clear the busy latch so Updates stays usable.
+                    self.update_busy = false;
+                    if self.update_notice == "Downloading update."
+                        || self.update_notice.starts_with("Installing update")
+                    {
+                        self.update_notice = "Update applied.".to_string();
+                    }
+                    ctx.request_repaint();
                 }
                 UpdateWorkerMsg::InstallFailed(err) => {
                     self.update_busy = false;
@@ -908,6 +939,11 @@ impl eframe::App for TrayApp {
         self.poll_token_results(ctx);
         self.tick_action_message(ctx);
         self.tick_agent_watchdog(ctx);
+
+        if self.update_busy {
+            // Keep draining InstallProgress while download/drain/install run.
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
 
         if Instant::now() >= self.next_update_check
             && !self.update_check_inflight
@@ -1316,6 +1352,66 @@ fn strip_ansi_escapes(text: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+fn configure_fonts(ctx: &egui::Context) {
+    use std::sync::Arc;
+
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "space_grotesk".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/SpaceGrotesk-Regular.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "space_grotesk_medium".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/SpaceGrotesk-Medium.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "space_grotesk_bold".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/SpaceGrotesk-Bold.ttf"
+        ))),
+    );
+
+    // Prefer Space Grotesk for UI text; keep built-in fallbacks for glyphs it lacks.
+    if let Some(proportional) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        proportional.insert(0, "space_grotesk".to_owned());
+    }
+    fonts.families.insert(
+        egui::FontFamily::Name("SpaceGroteskMedium".into()),
+        vec!["space_grotesk_medium".to_owned()],
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("SpaceGroteskBold".into()),
+        vec!["space_grotesk_bold".to_owned()],
+    );
+
+    ctx.set_fonts(fonts);
+
+    let mut style = (*ctx.style()).clone();
+    let medium = egui::FontFamily::Name("SpaceGroteskMedium".into());
+    let bold = egui::FontFamily::Name("SpaceGroteskBold".into());
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(22.0, bold.clone()),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(14.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(14.0, medium),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::new(12.0, egui::FontFamily::Proportional),
+    );
+    ctx.set_style(style);
 }
 
 fn scalattice_visuals() -> egui::Visuals {
