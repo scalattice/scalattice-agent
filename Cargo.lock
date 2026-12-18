@@ -3302,7 +3302,7 @@ dependencies = [
 
 [[package]]
 name = "scalattice-agent"
-version = "1.1.171"
+version = "1.1.172"
 dependencies = [
  "anyhow",
  "base64",
