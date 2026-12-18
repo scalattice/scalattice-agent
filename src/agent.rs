@@ -525,7 +525,8 @@ impl SessionState {
     }
 
     /// Replace the in-memory catalog from a live policy/catalog push (no reconnect).
-    fn apply_catalog(&mut self, catalog: Vec<CatalogModel>, cpu_ram_headroom_gb: Option<u32>) {
+    /// Returns true when callers should schedule a background lattice rebind.
+    fn apply_catalog(&mut self, catalog: Vec<CatalogModel>, cpu_ram_headroom_gb: Option<u32>) -> bool {
         if let Some(headroom) = cpu_ram_headroom_gb {
             if headroom > 0 {
                 self.cpu_ram_headroom_gb = headroom;
@@ -542,17 +543,23 @@ impl SessionState {
         self.logged_download_blockers = false;
         self.last_sync_token = None;
         self.prune_disabled_model_weights();
-        self.rebind_lattice_pieces();
         if !same_ids {
             info!(
                 catalog_models = self.catalog.len(),
                 "applied live catalog update"
             );
         }
+        // Rebind off the WS select task — SHA of multi-GB GGUFs must not stall
+        // heartbeats / protocol pongs.
+        true
     }
 
-    /// Adopt cloud Lattice disk placement and bind any on-disk GGUF that matches.
-    fn apply_placed_pieces(&mut self, pieces: Vec<crate::protocol::PlacedPiece>) {
+    /// Adopt cloud Lattice disk placement. Returns true when a background rebind
+    /// should run (placement list changed).
+    fn apply_placed_pieces(&mut self, pieces: Vec<crate::protocol::PlacedPiece>) -> bool {
+        if placed_pieces_equivalent(&self.placed_pieces, &pieces) {
+            return false;
+        }
         self.placed_pieces = pieces;
         let specs: Vec<crate::lattice_piece::PlacedPieceSpec> = self
             .placed_pieces
@@ -572,31 +579,28 @@ impl SessionState {
             })
             .collect();
         crate::lattice_piece::set_placed_pieces(specs);
-        self.rebind_lattice_pieces();
+        true
     }
 
-    fn rebind_lattice_pieces(&self) {
-        for model in &self.catalog {
-            if !self.is_model_enabled(&model.model_id) {
-                continue;
-            }
-            let has_placement = self
-                .placed_pieces
-                .iter()
-                .any(|p| p.model_id.trim() == model.model_id.trim());
-            if !has_placement && model.lattice_pieces.is_empty() {
-                continue;
-            }
-            if !self.catalog_ready_on_disk(model) {
-                continue;
-            }
-            if let Err(err) = crate::lattice_piece::assign_from_catalog(model) {
-                warn!(
-                    "lattice piece assign for {}: {err:#}",
-                    model.model_id
-                );
-            }
-        }
+    /// Models that need a lattice piece bind (enabled + on disk + placement/recipe).
+    fn lattice_rebind_targets(&self) -> Vec<CatalogModel> {
+        self.catalog
+            .iter()
+            .filter(|model| {
+                if !self.is_model_enabled(&model.model_id) {
+                    return false;
+                }
+                let has_placement = self
+                    .placed_pieces
+                    .iter()
+                    .any(|p| p.model_id.trim() == model.model_id.trim());
+                if !has_placement && model.lattice_pieces.is_empty() {
+                    return false;
+                }
+                self.catalog_ready_on_disk(model)
+            })
+            .cloned()
+            .collect()
     }
 
     fn runtime_for_model_id(&self, model_id: &str) -> String {
@@ -2091,6 +2095,47 @@ async fn refresh_disk_inventory(state: &Arc<Mutex<SessionState>>) {
     guard.persist_local_state();
 }
 
+fn placed_pieces_equivalent(
+    a: &[crate::protocol::PlacedPiece],
+    b: &[crate::protocol::PlacedPiece],
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let key = |p: &crate::protocol::PlacedPiece| {
+        (
+            p.model_id.trim().to_string(),
+            p.shard_id.trim().to_string(),
+            p.sha256.trim().to_ascii_lowercase(),
+            p.filename.trim().to_string(),
+        )
+    };
+    let mut aa: Vec<_> = a.iter().map(key).collect();
+    let mut bb: Vec<_> = b.iter().map(key).collect();
+    aa.sort();
+    bb.sort();
+    aa == bb
+}
+
+/// SHA-verify lattice GGUFs off the WebSocket select loop.
+async fn rebind_lattice_pieces_async(state: &Arc<Mutex<SessionState>>) {
+    let targets = {
+        let guard = state.lock().await;
+        guard.lattice_rebind_targets()
+    };
+    if targets.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for model in targets {
+            if let Err(err) = crate::lattice_piece::assign_from_catalog(&model) {
+                warn!("lattice piece assign for {}: {err:#}", model.model_id);
+            }
+        }
+    })
+    .await;
+}
+
 /// Best-effort WS write. Returns Ok even if the peer already reset: invoke tasks
 /// must not treat a dying socket as a logic failure that races the reconnect loop.
 async fn ws_send_text(write: &SharedWsWrite, text: &str) -> Result<()> {
@@ -2165,7 +2210,7 @@ async fn handle_server_message(
                         // Catalog before policy: policy sync reads the catalog.
                         guard.catalog = ready.catalog.clone();
                         let cancelled = guard.apply_model_policy(&ready.enabled_models);
-                        guard.apply_placed_pieces(ready.placed_pieces.clone());
+                        let _ = guard.apply_placed_pieces(ready.placed_pieces.clone());
                         guard.warm_runtime_model = ready
                             .warm_runtime_model
                             .as_deref()
@@ -2188,8 +2233,8 @@ async fn handle_server_message(
                         wait_flag
                     };
                     // Register immediately so the session stays alive. Catalog cancel
-                    // wait + weight sync + warm run in the background so this WS
-                    // select branch cannot stall heartbeats for up to 90s.
+                    // wait + lattice SHA + weight sync + warm run in the background so
+                    // this WS select branch cannot stall heartbeats for up to 90s.
                     send_register_message(state, write).await?;
                     let state_bg = state.clone();
                     let write_bg = write.clone();
@@ -2198,6 +2243,7 @@ async fn handle_server_message(
                         if let Some(flag) = cancelled_install {
                             wait_for_catalog_sync_idle(&flag).await;
                         }
+                        rebind_lattice_pieces_async(&state_bg).await;
                         {
                             let mut guard = state_bg.lock().await;
                             guard.sync_model_weights(hf_token, &token_bg);
@@ -2356,17 +2402,18 @@ async fn handle_server_message(
                         let purge_requested = !pong.purge_models.is_empty();
                         let catalog_updated = pong.catalog.is_some();
                         let hf_token = pong.hugging_face_token.clone();
-                        let (_transition, wait_sync) = {
+                        let (_transition, wait_sync, need_lattice_rebind) = {
                             let mut guard = state.lock().await;
                             guard.apply_compute_devices(&pong.compute_devices);
+                            let mut need_rebind = false;
                             if let Some(catalog) = pong.catalog.clone() {
-                                guard.apply_catalog(catalog, pong.cpu_ram_headroom_gb);
+                                need_rebind |= guard.apply_catalog(catalog, pong.cpu_ram_headroom_gb);
                             }
                             guard.apply_cloud_ws_max_bytes(pong.max_ws_message_bytes);
                             guard.apply_runtime_policy(pong.agent_runtime_policy.as_ref());
                             let cancelled_policy = guard.apply_model_policy(&pong.enabled_models);
                             if let Some(pieces) = pong.placed_pieces.clone() {
-                                guard.apply_placed_pieces(pieces);
+                                need_rebind |= guard.apply_placed_pieces(pieces);
                             }
                             let cancelled_purge =
                                 guard.cancel_installs_for_purge(&pong.purge_models);
@@ -2393,7 +2440,7 @@ async fn handle_server_message(
                             } else {
                                 None
                             };
-                            (transition, wait_sync)
+                            (transition, wait_sync, need_rebind)
                         };
                         let trash = {
                             let mut guard = state.lock().await;
@@ -2429,10 +2476,12 @@ async fn handle_server_message(
                             });
                         }
                         spawn_delete_staged_dirs(trash);
-                        // Apply server warm plan on each pong (slot targets arrive after register).
-                        // Never await warm on the WS select task — preload can take minutes.
+                        // Lattice SHA + warm preload stay off the WS select task.
                         let state_warm = state.clone();
                         tokio::spawn(async move {
+                            if need_lattice_rebind {
+                                rebind_lattice_pieces_async(&state_warm).await;
+                            }
                             apply_warm_plan(state_warm).await;
                         });
                         if state.lock().await.needs_reregister() {

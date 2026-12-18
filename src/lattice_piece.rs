@@ -45,8 +45,24 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn assignment_matches(model_id: &str, shard_id: &str, expected_sha: &str, path: &Path) -> bool {
+    let want = expected_sha.trim().to_ascii_lowercase();
+    current_piece().is_some_and(|p| {
+        p.model_id == model_id
+            && p.shard_id == shard_id
+            && p.path == path
+            && !p.expected_sha.is_empty()
+            && p.expected_sha == want
+    })
+}
+
 /// Record the piece this agent is allowed to serve for Lattice pods.
+/// Skips a full-file SHA when the same bind is already verified (policy pushes
+/// used to re-hash multi-GB GGUFs on the WebSocket thread and stall the session).
 pub fn assign_piece(model_id: &str, shard_id: &str, expected_sha: &str, path: PathBuf) -> Result<()> {
+    if assignment_matches(model_id, shard_id, expected_sha, &path) {
+        return Ok(());
+    }
     let sha = verify_file_sha256(&path, expected_sha)?;
     let mut g = ASSIGNED.lock().unwrap();
     *g = Some(PieceAssignment {
@@ -56,6 +72,16 @@ pub fn assign_piece(model_id: &str, shard_id: &str, expected_sha: &str, path: Pa
         path,
     });
     Ok(())
+}
+
+fn record_assignment(model_id: &str, shard_id: &str, expected_sha: String, path: PathBuf) {
+    let mut g = ASSIGNED.lock().unwrap();
+    *g = Some(PieceAssignment {
+        model_id: model_id.to_string(),
+        shard_id: shard_id.to_string(),
+        expected_sha,
+        path,
+    });
 }
 
 #[allow(dead_code)] // Used when placement clears all binds without a path.
@@ -167,13 +193,7 @@ pub fn assign_from_placement(model_id: &str, runtime_model: &str) -> Result<()> 
         );
         return Ok(());
     }
-    let mut g = ASSIGNED.lock().unwrap();
-    *g = Some(PieceAssignment {
-        model_id: model_id.to_string(),
-        shard_id: shard_id.to_string(),
-        expected_sha: String::new(),
-        path: path.clone(),
-    });
+    record_assignment(model_id, shard_id, String::new(), path.clone());
     info!(
         model = %model_id,
         shard = %shard_id,
@@ -215,9 +235,12 @@ pub fn assign_from_catalog(model: &crate::protocol::CatalogModel) -> Result<()> 
         }
         let sha = piece.sha256.trim();
         if !sha.is_empty() {
+            if assignment_matches(&model.model_id, shard_id, sha, &path) {
+                return Ok(());
+            }
             match verify_file_sha256(&path, sha) {
-                Ok(_) => {
-                    assign_piece(&model.model_id, shard_id, sha, path.clone())?;
+                Ok(got) => {
+                    record_assignment(&model.model_id, shard_id, got, path.clone());
                     info!(
                         model = %model.model_id,
                         shard = %shard_id,
@@ -241,13 +264,12 @@ pub fn assign_from_catalog(model: &crate::protocol::CatalogModel) -> Result<()> 
         if !want_name.is_empty() && want_name == file_name {
             // Filename match without sha — still bind shard id; invoke admit
             // will require sha when the ticket carries one.
-            let mut g = ASSIGNED.lock().unwrap();
-            *g = Some(PieceAssignment {
-                model_id: model.model_id.clone(),
-                shard_id: shard_id.to_string(),
-                expected_sha: String::new(),
-                path: path.clone(),
-            });
+            record_assignment(
+                &model.model_id,
+                shard_id,
+                String::new(),
+                path.clone(),
+            );
             info!(
                 model = %model.model_id,
                 shard = %shard_id,
@@ -290,6 +312,10 @@ pub fn admit_for_invoke(
         }
         if p.path != path {
             bail!("lattice_piece_path_mismatch");
+        }
+        let want = expected_sha.trim().to_ascii_lowercase();
+        if !p.expected_sha.is_empty() && p.expected_sha == want {
+            return Ok(());
         }
         verify_file_sha256(&path, expected_sha)?;
         return Ok(());
