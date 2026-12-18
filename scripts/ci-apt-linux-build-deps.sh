@@ -140,8 +140,35 @@ install_vulkan_sdk_from_lunarg() {
   sudo install -m 755 "${sdk_root}/bin/glslc" /usr/local/bin/glslc
   sudo ln -sfn /usr/local/bin/glslc /usr/bin/glslc
 
+  # Newer LunarG SDKs ship headers + glslc but may omit libvulkan.so (loader comes
+  # from apt libvulkan1 as .so.1 only). CMake FindVulkan needs Vulkan_LIBRARY.
+  local vulkan_lib=""
+  local cand
+  for cand in \
+    "${sdk_root}/lib/libvulkan.so" \
+    "${sdk_root}/lib/libvulkan.so.1" \
+    /usr/lib/x86_64-linux-gnu/libvulkan.so \
+    /usr/lib/x86_64-linux-gnu/libvulkan.so.1
+  do
+    if [[ -e "$cand" ]]; then
+      vulkan_lib="$cand"
+      break
+    fi
+  done
+  if [[ -z "$vulkan_lib" ]]; then
+    echo "libvulkan not found under SDK or /usr" >&2
+    find "${sdk_root}/lib" -maxdepth 1 -name 'libvulkan*' 2>/dev/null | head -20 >&2 || true
+    return 1
+  fi
+  if [[ "$vulkan_lib" == *.so.* ]]; then
+    sudo mkdir -p "${sdk_root}/lib"
+    sudo ln -sfn "$vulkan_lib" "${sdk_root}/lib/libvulkan.so"
+    vulkan_lib="${sdk_root}/lib/libvulkan.so"
+  fi
+
   export_github_env VULKAN_SDK "$sdk_root"
   export_github_env Vulkan_GLSLC_EXECUTABLE "${sdk_root}/bin/glslc"
+  export_github_env Vulkan_LIBRARY "$vulkan_lib"
   # SDK first so FindVulkan does not pick jammy's 1.3.204 headers from /usr.
   export_github_env CMAKE_PREFIX_PATH "${sdk_root}:/usr"
   export_github_env LD_LIBRARY_PATH "${sdk_root}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -150,6 +177,7 @@ install_vulkan_sdk_from_lunarg() {
     echo "${sdk_root}/bin" >>"$GITHUB_PATH"
   fi
   echo "==> VULKAN_SDK=${sdk_root}"
+  echo "==> Vulkan_LIBRARY=${vulkan_lib}"
   echo "==> vulkan.hpp present: $(test -f "${sdk_root}/include/vulkan/vulkan.hpp" && echo yes || echo no)"
 }
 
