@@ -119,7 +119,7 @@ jobs:
         with:
           # Jammy + LunarG SDK key (24.04 caches / old cmake vulkan paths break jammy).
           # v3: Cargo 1.100 build-dir layout breaks llama-cpp-sys hard_link (nth(3)→build/deps).
-          shared-key: release-x86_64-gpu-jammy-vulkansdk-v3
+          shared-key: release-x86_64-gpu-jammy-vulkansdk-v4
           cache-targets: true
           cache-workspace-crates: true
       - name: Build + package
