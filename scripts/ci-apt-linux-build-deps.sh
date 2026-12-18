@@ -15,7 +15,8 @@ if [[ "${1:-}" == "--minimal" ]]; then
 fi
 
 export DEBIAN_FRONTEND=noninteractive
-VULKAN_SDK_VERSION="${VULKAN_SDK_VERSION:-1.3.296.0}"
+# LunarG retires old tarballs (1.3.296.0 404'd). Pin a current 1.4.x that still downloads.
+VULKAN_SDK_VERSION="${VULKAN_SDK_VERSION:-1.4.350.0}"
 
 wait_dpkg() {
   local i=0
@@ -88,14 +89,39 @@ install_vulkan_sdk_from_lunarg() {
     echo "LunarG Linux SDK fallback is x86_64-only (got ${arch})" >&2
     return 1
   fi
-  local url="https://sdk.lunarg.com/sdk/download/${ver}/linux/vulkansdk-linux-x86_64-${ver}.tar.xz"
   local tarball="/tmp/vulkansdk-linux-x86_64-${ver}.tar.xz"
   local sdk_root="/opt/vulkan-sdk/${ver}/x86_64"
+  # Named archive first; generic vulkan_sdk.tar.xz is the API fallback. ?Human=true
+  # avoids LunarG bot rate-limits that return HTML/empty bodies.
+  local urls=(
+    "https://sdk.lunarg.com/sdk/download/${ver}/linux/vulkansdk-linux-x86_64-${ver}.tar.xz?Human=true"
+    "https://sdk.lunarg.com/sdk/download/${ver}/linux/vulkan_sdk.tar.xz?Human=true"
+  )
   echo "==> downloading LunarG Vulkan SDK ${ver} (headers + glslc)"
-  curl -fsSL --retry 5 --retry-delay 5 -o "$tarball" "$url"
+  local downloaded=0
+  local url
+  for url in "${urls[@]}"; do
+    if curl -fsSL --retry 5 --retry-delay 5 -o "$tarball" "$url"; then
+      downloaded=1
+      break
+    fi
+    echo "==> download failed for ${url}; trying next" >&2
+  done
+  if [[ "$downloaded" -ne 1 ]]; then
+    echo "Failed to download LunarG Vulkan SDK ${ver}" >&2
+    return 1
+  fi
   sudo mkdir -p /opt/vulkan-sdk
   sudo tar -xJf "$tarball" -C /opt/vulkan-sdk
   rm -f "$tarball"
+  # Layout is usually ${ver}/x86_64; some SDKs extract as ${ver} only.
+  if [[ ! -d "$sdk_root" ]]; then
+    if [[ -d "/opt/vulkan-sdk/${ver}" && -x "/opt/vulkan-sdk/${ver}/bin/glslc" ]]; then
+      sdk_root="/opt/vulkan-sdk/${ver}"
+    elif [[ -d "/opt/vulkan-sdk/${ver}" && -x "/opt/vulkan-sdk/${ver}/x86_64/bin/glslc" ]]; then
+      sdk_root="/opt/vulkan-sdk/${ver}/x86_64"
+    fi
+  fi
   if [[ ! -d "$sdk_root" ]]; then
     echo "SDK root missing after extract: ${sdk_root}" >&2
     find /opt/vulkan-sdk -maxdepth 3 -type d 2>/dev/null | head -40 >&2 || true
