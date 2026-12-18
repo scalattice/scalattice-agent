@@ -20,11 +20,57 @@ pub fn loopback_http_override(key: &str) -> Option<String> {
     loopback_override(key, &["http"])
 }
 
-/// Loopback-only WebSocket URL (`SCALATTICE_WS_URL`). Rejects anything that is
-/// not `ws://127.0.0.1|localhost|::1` so a compromised env cannot redirect the
-/// fleet to an attacker.
+/// WebSocket URL for the agent.
+///
+/// Default: Scalattice Cloud.
+/// Overrides (explicit env / agent.env only):
+/// - `ws://127.0.0.1|localhost|::1…` always allowed (CI / same-host canary).
+/// - Private LAN `ws://` (RFC1918) only when `SCALATTICE_TEST_ALLOW_PRIVATE_WS=1`
+///   is set — for private-network testing against a LAN server. Never enable on
+///   production fleet installs.
 pub fn agent_ws_url() -> String {
-    loopback_override("SCALATTICE_WS_URL", &["ws"]).unwrap_or_else(|| SCALATTICE_WS_URL.to_string())
+    if let Some(url) = loopback_override("SCALATTICE_WS_URL", &["ws"]) {
+        return url;
+    }
+    if test_allow_private_ws() {
+        if let Some(url) = private_ws_override("SCALATTICE_WS_URL") {
+            return url;
+        }
+    }
+    SCALATTICE_WS_URL.to_string()
+}
+
+fn test_allow_private_ws() -> bool {
+    matches!(
+        env_or_agent_file("SCALATTICE_TEST_ALLOW_PRIVATE_WS")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn private_ws_override(key: &str) -> Option<String> {
+    let raw = env_or_agent_file(key)?;
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return None;
+    };
+    if !parsed.scheme().eq_ignore_ascii_case("ws") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let ok = host
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .map(|ip| {
+            let o = ip.octets();
+            o[0] == 10
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+                || ip.is_loopback()
+        })
+        .unwrap_or(false);
+    ok.then(|| raw.trim().trim_end_matches('/').to_string())
 }
 
 /// True when this process is the CI update smoke (isolated HOME, mock Cloud).
@@ -310,5 +356,16 @@ mod tests {
             &["http"]
         ));
         assert!(!is_loopback_url("not-a-url", &["http"]));
+    }
+
+    #[test]
+    fn private_ws_accepts_rfc1918_only() {
+        std::env::set_var("SCALATTICE_WS_URL", "ws://192.168.0.85:8080/v1/providers/agent/ws");
+        assert!(private_ws_override("SCALATTICE_WS_URL").is_some());
+        std::env::set_var("SCALATTICE_WS_URL", "ws://8.8.8.8:8080/v1/providers/agent/ws");
+        assert!(private_ws_override("SCALATTICE_WS_URL").is_none());
+        std::env::set_var("SCALATTICE_WS_URL", "wss://192.168.0.85/v1/providers/agent/ws");
+        assert!(private_ws_override("SCALATTICE_WS_URL").is_none());
+        std::env::remove_var("SCALATTICE_WS_URL");
     }
 }

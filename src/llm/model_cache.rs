@@ -259,7 +259,7 @@ fn fallback_occupancy_gb(model_path: &Path, pool: &VirtualCard, load_tier: usize
         Some(label) if label == "gpu-offload" || label == "gpu-offload-reduced" => {
             let n_layer = shape.filter(|s| s.usable()).map(|s| s.n_layer);
             let mut layers =
-                offload_layers_for_available(pool.total_vram_gb, Some(weight), n_layer);
+                offload_layers_for_available(f64::from(pool.total_vram_gb), Some(weight), n_layer);
             if label == "gpu-offload-reduced" {
                 layers = (layers / 2).max(1);
             }

@@ -12,6 +12,8 @@ mod gpu_occupancy;
 mod config;
 mod inference;
 mod invoke_code;
+mod lattice_piece;
+mod lattice_ticket;
 mod llm;
 mod logging;
 mod image;

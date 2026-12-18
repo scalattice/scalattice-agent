@@ -545,13 +545,52 @@ pub fn generate_with_callback_cancellable(
     })
 }
 
+/// Matched cards use experimental tensor split. Mixed SKU/VRAM use layer split:
+/// with no tensor_split set, llama.cpp sizes each card's share by its free VRAM.
+fn pool_split_mode(pool: &VirtualCard) -> LlamaSplitMode {
+    let names: Vec<String> = pool.devices.iter().map(|d| d.name.clone()).collect();
+    let vrams: Vec<u32> = pool.devices.iter().map(|d| d.vram_gb).collect();
+    if crate::compute_pool::cuda_name_vram_homogeneous(&names, &vrams) {
+        LlamaSplitMode::Tensor
+    } else {
+        LlamaSplitMode::Layer
+    }
+}
+
 pub(crate) fn model_params_for_pool(pool: &VirtualCard) -> Result<LlamaModelParams> {
     let ggml_devices: Vec<usize> = pool.cuda_device_ids.iter().map(|id| *id as usize).collect();
 
     let mut model_params = LlamaModelParams::default();
 
+    // Lattice shard coordinator: local accelerators + remote RPC devices, layer split.
+    // (RPC tensor-split is still fragile across >2 ranks; layer is the compatible path.)
+    if super::rpc_fabric::is_shard_coordinator() {
+        let mut devices = ggml_devices.clone();
+        if devices.is_empty() {
+            devices.extend(cuda_ggml_device_indices());
+        }
+        for idx in super::rpc_fabric::rpc_device_indices() {
+            if !devices.contains(&idx) {
+                devices.push(idx);
+            }
+        }
+        if devices.len() > 1 {
+            info!(
+                devices = ?devices,
+                "lattice shard load (local + RPC peers, split_mode=layer)"
+            );
+            return Ok(model_params
+                .with_split_mode(LlamaSplitMode::Layer)
+                .with_devices(&devices)
+                .context("configure lattice RPC shard devices")?
+                .with_n_gpu_layers(999));
+        }
+        warn!("lattice shard coordinator flagged but fewer than 2 devices; falling back");
+    }
+
     match pool.strategy {
         PoolStrategy::TensorParallel if ggml_devices.len() > 1 => {
+            let split_mode = pool_split_mode(pool);
             let cuda_indices = cuda_ggml_device_indices();
             let available_devices: Vec<usize> = ggml_devices.iter()
                 .copied()
@@ -571,28 +610,24 @@ pub(crate) fn model_params_for_pool(pool: &VirtualCard) -> Result<LlamaModelPara
                     available = ?available_devices,
                     "Some requested CUDA devices not found in backend; using available devices"
                 );
-                if !pool.tensor_split.is_empty() {
-                    info!(
-                        devices = ?available_devices,
-                        tensor_split = ?pool.tensor_split,
-                        "tensor-parallel load (VRAM proportions; llama.cpp uses equal split when unset via API)"
-                    );
-                }
+                info!(
+                    devices = ?available_devices,
+                    split_mode = ?split_mode,
+                    "multi-GPU pod load"
+                );
                 model_params = model_params
-                    .with_split_mode(LlamaSplitMode::Tensor)
+                    .with_split_mode(split_mode)
                     .with_devices(&available_devices)
                     .context("configure multi-GPU tensor parallel devices")?
                     .with_n_gpu_layers(999);
             } else {
-                if !pool.tensor_split.is_empty() {
-                    info!(
-                        devices = ?ggml_devices,
-                        tensor_split = ?pool.tensor_split,
-                        "tensor-parallel load (VRAM proportions; llama.cpp uses equal split when unset via API)"
-                    );
-                }
+                info!(
+                    devices = ?ggml_devices,
+                    split_mode = ?split_mode,
+                    "multi-GPU pod load"
+                );
                 model_params = model_params
-                    .with_split_mode(LlamaSplitMode::Tensor)
+                    .with_split_mode(split_mode)
                     .with_devices(&ggml_devices)
                     .context("configure multi-GPU tensor parallel devices")?
                     .with_n_gpu_layers(999);
@@ -900,33 +935,63 @@ pub(crate) fn gguf_weight_gb(path: &Path) -> Option<f64> {
         .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
-fn live_placement_vram_gb(advertised_gb: u32) -> u32 {
+fn live_placement_vram_gb(advertised_gb: u32) -> f64 {
     #[cfg(test)]
     {
-        return advertised_gb;
+        return f64::from(advertised_gb);
     }
     #[cfg(not(test))]
     match crate::specs::live_cuda_free_vram_gb() {
         Some(free) if free.is_finite() && free >= 0.0 => {
-            let free_u = free.floor() as u32;
-            if free_u < advertised_gb {
+            // Keep the measured fraction. Flooring 3.93 GB to 3 made a free
+            // 4 GB card refuse ornith/qwen offload that 3.93 GB can still place.
+            if free + 0.005 < f64::from(advertised_gb) {
                 info!(
                     advertised_gb,
                     free_gb = format!("{:.2}", free),
                     "live GPU free VRAM is below advertised capacity"
                 );
             }
-            advertised_gb.min(free_u)
+            f64::from(advertised_gb).min(free)
         }
-        _ => advertised_gb,
+        _ => f64::from(advertised_gb),
     }
 }
 
-fn gpu_full_fits_available(available_gb: u32, weight_gb: Option<f64>) -> bool {
+fn live_pooled_vram_gb(advertised_gb: u32) -> f64 {
+    #[cfg(test)]
+    {
+        return f64::from(advertised_gb);
+    }
+    #[cfg(not(test))]
+    match crate::specs::live_cuda_free_vram_sum_gb() {
+        Some(free) if free.is_finite() && free >= 0.0 => f64::from(advertised_gb).min(free),
+        _ => f64::from(advertised_gb),
+    }
+}
+
+/// Mixed-card pod (layer split by free VRAM): pooled free must cover the full
+/// host need plus a CUDA context/compute reserve on every card.
+pub(crate) fn should_attempt_layer_pod(pool: &VirtualCard, pooled_free_gb: f64, weight_gb: Option<f64>) -> bool {
+    const PER_GPU_RESERVE_GB: f64 = 0.6;
+    let n = pool.cuda_device_ids.len();
+    if n < 2 || cuda_devices_compatible_for_tp(pool) {
+        return false;
+    }
+    let Some(w) = weight_gb.filter(|w| *w > 0.05) else {
+        return false;
+    };
+    if should_attempt_single_gpu_full(pool, weight_gb) {
+        return false;
+    }
+    let need = crate::models::full_host_need_from_weight(w, 4096) + PER_GPU_RESERVE_GB * n as f64;
+    pooled_free_gb + 0.005 >= need
+}
+
+fn gpu_full_fits_available(available_gb: f64, weight_gb: Option<f64>) -> bool {
     match weight_gb {
         Some(w) if w > 0.05 => {
-            f64::from(available_gb.max(1)) + 0.005
-                >= crate::models::full_host_need_from_weight(w, 4096)
+            available_gb.max(1.0) + 0.005 >= crate::models::full_host_need_from_weight(w, 4096)
         }
         _ => false,
     }
@@ -1143,16 +1208,17 @@ pub(crate) fn estimated_n_layer(weight_gb: f64) -> u32 {
 /// Layer count comes from GGUF `block_count` (or a heavy-layer estimate).
 /// `offload_layer_budget` is only a VRAM-sized backstop when weight is unknown.
 pub(crate) fn offload_layers_for_available(
-    available_gb: u32,
+    available_gb: f64,
     weight_gb: Option<f64>,
     n_layer: Option<u32>,
 ) -> u32 {
-    let vram_guess = offload_layer_budget(available_gb);
+    let available_floor = available_gb.max(0.0).floor() as u32;
+    let vram_guess = offload_layer_budget(available_floor);
     let Some(w) = weight_gb.filter(|w| *w > 0.05) else {
         return vram_guess;
     };
     let extra = crate::models::full_host_need_from_weight(w, 4096) - w;
-    let for_weights = (f64::from(available_gb) - extra).max(0.0);
+    let for_weights = (available_gb.max(0.0) - extra).max(0.0);
     if for_weights < 0.01 || vram_guess == 0 {
         return 0;
     }
@@ -1211,6 +1277,14 @@ fn load_param_candidates_with_plan(
     let advertised = full_placement_vram_gb(pool);
     let available = live_placement_vram_gb(advertised);
 
+    // A single local GPU may be too small for the whole model. The shard
+    // coordinator still has to load across the attached RPC devices.
+    if super::rpc_fabric::is_shard_coordinator()
+        && !super::rpc_fabric::rpc_device_indices().is_empty()
+    {
+        candidates.push(("lattice-shard", model_params_for_pool(pool)?));
+    }
+
     match pool.strategy {
         PoolStrategy::TensorParallel => {
             // Prefer largest single GPU whenever the model fits there. TP on mixed
@@ -1239,11 +1313,20 @@ fn load_param_candidates_with_plan(
                     "using tensor-parallel gpu-full (model exceeds single GPU)"
                 );
                 candidates.push(("gpu-full", model_params_for_pool(pool)?));
+            } else if should_attempt_layer_pod(pool, live_pooled_vram_gb(advertised), weight_gb) {
+                info!(
+                    weight_gb = weight_gb.unwrap_or(-1.0),
+                    gpus = pool.cuda_device_ids.len(),
+                    total_vram_gb = pool.total_vram_gb,
+                    "using layer-split pod gpu-full across mixed GPUs"
+                );
+                candidates.push(("gpu-full", model_params_for_pool(pool)?));
             } else {
                 info!(
                     weight_gb = weight_gb.unwrap_or(-1.0),
                     min_vram_gb = cuda_device_vram_gb(pool).into_iter().min().unwrap_or(0),
                     primary_vram_gb = available,
+                    pooled_free_gb = format!("{:.2}", live_pooled_vram_gb(advertised)),
                     tp_compatible = cuda_devices_compatible_for_tp(pool),
                     "skipping gpu-full (model does not fit GPUs safely); starting at offload"
                 );
@@ -1728,10 +1811,10 @@ mod tests {
     #[test]
     fn glm_flash_offload_does_not_claim_all_layers_on_partial_free() {
         // 19.8 GB MoE, 47 layers, 17 GB live free: must leave KV/compute room.
-        let n = offload_layers_for_available(17, Some(19.77), Some(47));
+        let n = offload_layers_for_available(17.0, Some(19.77), Some(47));
         assert!(n > 0, "{n}");
         assert!(n < 47, "would dump all layers into 17 GB free, got {n}");
-        let guessed = offload_layers_for_available(17, Some(19.77), None);
+        let guessed = offload_layers_for_available(17.0, Some(19.77), None);
         assert!(
             guessed < 47,
             "missing shape must not dump all layers, got {guessed}"
@@ -1744,11 +1827,14 @@ mod tests {
     fn tiny_live_free_refuses_token_offload_of_large_weight() {
         // Fleet LAPTOP/SJVL: 1–2 GB free on a 4–8 GB card still produced a
         // multi-layer offload that mmap'd ~5.5 GB for minutes.
-        assert_eq!(offload_layers_for_available(1, Some(5.5), Some(32)), 0);
-        assert_eq!(offload_layers_for_available(2, Some(5.5), Some(32)), 0);
+        assert_eq!(offload_layers_for_available(1.0, Some(5.5), Some(32)), 0);
+        assert_eq!(offload_layers_for_available(2.0, Some(5.5), Some(32)), 0);
         // Enough free for a meaningful slice should still offload.
-        let n = offload_layers_for_available(4, Some(5.5), Some(32));
+        let n = offload_layers_for_available(4.0, Some(5.5), Some(32));
         assert!(n > 0, "{n}");
+        // A nearly full 4 GB card still has the fraction the floor used to drop.
+        let almost = offload_layers_for_available(3.93, Some(5.5), Some(32));
+        assert!(almost > 0, "{almost}");
     }
 
     #[test]

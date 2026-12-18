@@ -59,6 +59,15 @@ pub struct AgentRuntime {
     /// Graphics cards are installed but cannot run this agent (driver too old).
     #[serde(rename = "acceleratorFault", skip_serializing_if = "Option::is_none")]
     pub accelerator_fault: Option<String>,
+    /// Localhost/LAN GGML-RPC endpoint (`host:port`) for diagnostics. Omitted when RPC is off.
+    #[serde(rename = "rpcEndpoint", skip_serializing_if = "Option::is_none")]
+    pub rpc_endpoint: Option<String>,
+    /// Naked LAN RPC enabled (lab dual-gate). Ineligible for production fabric.
+    #[serde(rename = "rpcInsecure")]
+    pub rpc_insecure: bool,
+    /// Can accept router-relayed fabric sessions (localhost RPC on a slot).
+    #[serde(rename = "fabricReady")]
+    pub fabric_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,6 +178,10 @@ pub fn build_runtime(
         idle_slots: Some(idle_slots),
         gpu_occupied,
         accelerator_fault: fault.map(str::to_string),
+        rpc_endpoint: crate::llm::advertised_endpoint()
+            .or_else(|| crate::llm::any_slot_rpc_port().map(|p| format!("127.0.0.1:{p}"))),
+        rpc_insecure: crate::llm::rpc_insecure_allowed(),
+        fabric_ready: crate::llm::fabric_ready(),
     }
 }
 
@@ -326,6 +339,7 @@ mod tests {
                 sha256: None,
                 companion_sha256: vec![],
             }),
+            lattice_pieces: Vec::new(),
         }
     }
 
@@ -372,6 +386,7 @@ mod tests {
                 rss_mb: None,
                 vram_used_mb: None,
                 util_pct: None,
+                vram_free_gb: None,
             })
             .collect()
     }

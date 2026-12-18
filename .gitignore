@@ -2,6 +2,8 @@
 /target-*
 /dist
 /.tools
+# Local lab stamp only (placements/lan-lab); never ship.
+.lab-build-rev
 # Engine checkouts and build output. scripts/build-*.sh recreate these.
 /native/sd/upstream/
 /native/sd/out/

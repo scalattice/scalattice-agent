@@ -385,7 +385,47 @@ fn detect_nvidia_devices() -> Vec<ComputeDevice> {
     }
     // Fill any missing nameplates: per-index memory query, then nvidia-smi -q.
     fill_nvidia_vram_gaps(&mut devices);
+    reconcile_nvidia_used_with_live_free(&mut devices);
     devices
+}
+
+/// Prefer the higher free estimate from `live_cuda_free_*` (max of total−used and
+/// memory.free) when writing `vramUsedGb`, so WDDM under-reports of free do not
+/// stick in heartbeat / router packing.
+#[cfg(not(target_os = "macos"))]
+fn reconcile_nvidia_used_with_live_free(devices: &mut [ComputeDevice]) {
+    let free_map = live_cuda_free_vram_by_index();
+    if free_map.is_empty() {
+        return;
+    }
+    for device in devices.iter_mut() {
+        let Some(idx) = device
+            .id
+            .strip_prefix("nvidia:")
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(free_gb) = free_map.get(&idx).copied() else {
+            continue;
+        };
+        let Some(total) = device.vram_gb else {
+            continue;
+        };
+        if total == 0 || !free_gb.is_finite() || free_gb < 0.0 {
+            continue;
+        }
+        let derived_used = ((f64::from(total) - free_gb).max(0.0).round() as u32).min(total);
+        match device.vram_used_gb {
+            Some(reported) if derived_used < reported => {
+                device.vram_used_gb = Some(derived_used);
+            }
+            None => {
+                device.vram_used_gb = Some(derived_used);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// When a GPU was found by name but without memory.total, keep probing until we
@@ -672,6 +712,30 @@ pub fn live_cuda_free_vram_gb() -> Option<f64> {
             .iter()
             .filter_map(|idx| map.get(idx).copied())
             .reduce(f64::min)
+    }
+}
+
+/// Live free VRAM (GiB) summed over this process's visible CUDA devices
+/// (a layer-split pod spreads weights across all of them).
+#[cfg_attr(test, allow(dead_code))]
+pub fn live_cuda_free_vram_sum_gb() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let wanted = cuda_visible_physical_indices();
+        if wanted.is_empty() {
+            return None;
+        }
+        let map = live_cuda_free_vram_by_index();
+        let free: Vec<f64> = wanted.iter().filter_map(|idx| map.get(idx).copied()).collect();
+        if free.is_empty() {
+            None
+        } else {
+            Some(free.iter().sum())
+        }
     }
 }
 

@@ -227,6 +227,33 @@ pub fn placement_sys_ram_need_gb(
     need_vision: bool,
     cpu_ram_headroom_gb: u32,
 ) -> u32 {
+    placement_sys_ram_need_gb_for_rpc_peers(
+        model,
+        card,
+        need_vision,
+        cpu_ram_headroom_gb,
+        0,
+        0,
+    )
+}
+
+/// Sys-RAM reserve when this card loads with `peer_count` layer-RPC peers.
+///
+/// llama.cpp layer-splits weights across local + peer GPUs by free VRAM. Sys-RAM
+/// spill must track the **local** weight/KV share — not the full single-machine
+/// model — or coordinators falsely refuse (lab: need 8 / have 7 with peers dialed).
+///
+/// `peer_vram_gb_total` is the sum of peer card VRAM when known (0 = estimate).
+/// Unknown peers are treated as half this card each (floor 2 GB), which biases
+/// toward a larger local share and a conservative RAM reserve.
+pub fn placement_sys_ram_need_gb_for_rpc_peers(
+    model: &CatalogModel,
+    card: &VirtualCard,
+    need_vision: bool,
+    cpu_ram_headroom_gb: u32,
+    peer_count: usize,
+    peer_vram_gb_total: u32,
+) -> u32 {
     if model.is_image_job() {
         return 0;
     }
@@ -236,17 +263,40 @@ pub fn placement_sys_ram_need_gb(
         }
         PoolStrategy::Metal => 0, // unified memory already counted as the card pool
         _ => {
-            let vram = f64::from(card.total_vram_gb);
-            let weights = gpu_weights_need_gb_for_job(model, need_vision);
-            let spilled = (weights - vram).max(0.0);
-            let kv_ram = if kv_fits_on_gpu(vram, model, need_vision) {
-                0.0
+            let local_vram = f64::from(card.total_vram_gb);
+            let full_weights = gpu_weights_need_gb_for_job(model, need_vision);
+            let full_kv = job_kv_gb(model, need_vision);
+            let (weights, kv) = if peer_count == 0 || local_vram <= 0.0 {
+                (full_weights, full_kv)
             } else {
-                job_kv_gb(model, need_vision)
+                let peer_vram = if peer_vram_gb_total > 0 {
+                    f64::from(peer_vram_gb_total)
+                } else {
+                    peer_count as f64 * (local_vram * 0.5).max(2.0)
+                };
+                let pool = (local_vram + peer_vram).max(local_vram);
+                let local_frac = (local_vram / pool).clamp(0.05, 1.0);
+                (full_weights * local_frac, full_kv * local_frac)
+            };
+            let spilled = (weights - local_vram).max(0.0);
+            let leftover = (local_vram - weights).max(0.0);
+            let kv_ram = if peer_count == 0 {
+                if kv_fits_on_gpu(local_vram, model, need_vision) {
+                    0.0
+                } else {
+                    full_kv
+                }
+            } else {
+                (kv - leftover).max(0.0)
             };
             let need = spilled + kv_ram;
             if need <= 0.05 {
-                return 0;
+                return if peer_count > 0 {
+                    // RPC staging / host maps still need a small concurrent reserve.
+                    cpu_ram_headroom_gb.max(1)
+                } else {
+                    0
+                };
             }
             gb_ceil(Some(need))
                 .saturating_add(cpu_ram_headroom_gb)
@@ -648,6 +698,7 @@ mod tests {
             vision_max_image_side_px: None,
             vision_max_image_pixels: None,
             weights: None,
+        lattice_pieces: Vec::new(),
         }
     }
 
@@ -678,6 +729,7 @@ mod tests {
             vision_max_image_side_px: None,
             vision_max_image_pixels: None,
             weights: None,
+        lattice_pieces: Vec::new(),
         }
     }
 
@@ -705,6 +757,55 @@ mod tests {
         );
         m.kv_cache_gb = Some(1.2);
         assert_eq!(warm_kv_offload_ram_need_gb(&m, false), 2);
+    }
+
+    #[test]
+    fn rpc_peer_sys_ram_tracks_local_share_not_fixed_clamp() {
+        // Tight 4 GB card + ~5.3 GB weights: solo spills; one peer should cut sys-RAM need.
+        let mut m = catalog(4.0, 5.3, 8.0);
+        m.kv_cache_gb = Some(2.0);
+        m.gpu_weights_vram_gb = Some(5.3);
+        let tight = build_virtual_card(&[ComputeDevice {
+            id: "nvidia:0".into(),
+            kind: "discrete".into(),
+            name: "GTX".into(),
+            vram_gb: Some(4),
+            vram_used_gb: None,
+            util_pct: None,
+            enabled: true,
+        }])
+        .unwrap();
+        let solo = placement_sys_ram_need_gb(&m, &tight, false, 2);
+        let with_peer = placement_sys_ram_need_gb_for_rpc_peers(&m, &tight, false, 2, 1, 8);
+        assert!(
+            solo >= 4,
+            "solo spill on a 4 GB card should reserve real sys RAM, got {solo}"
+        );
+        assert!(
+            with_peer < solo,
+            "rpc local share must need less sys RAM than full-model solo ({with_peer} vs {solo})"
+        );
+        // Fat 8 GB coordinator + 4 GB peer: local share fits → headroom only (not a 2–4 clamp).
+        let fat = build_virtual_card(&[ComputeDevice {
+            id: "nvidia:0".into(),
+            kind: "discrete".into(),
+            name: "RTX".into(),
+            vram_gb: Some(8),
+            vram_used_gb: None,
+            util_pct: None,
+            enabled: true,
+        }])
+        .unwrap();
+        let fat_rpc = placement_sys_ram_need_gb_for_rpc_peers(&m, &fat, false, 2, 1, 4);
+        assert!(
+            fat_rpc <= 3,
+            "local shard that fits GPU should only reserve headroom, got {fat_rpc}"
+        );
+        let known_big_peer = placement_sys_ram_need_gb_for_rpc_peers(&m, &fat, false, 2, 1, 24);
+        assert!(
+            known_big_peer <= fat_rpc,
+            "larger peer VRAM ⇒ smaller local share ⇒ less or equal RAM need"
+        );
     }
 
     #[test]
@@ -1135,6 +1236,7 @@ mod tests {
             vision_max_image_side_px: None,
             vision_max_image_pixels: None,
             weights: None,
+        lattice_pieces: Vec::new(),
         }
     }
 

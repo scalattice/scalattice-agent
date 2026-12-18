@@ -102,6 +102,16 @@ pub fn models_cache_dir() -> PathBuf {
         .join("models")
 }
 
+/// GGML-RPC weight hash cache (SET_TENSOR_HASH). Peers prime this from local GGUF
+/// so cross-machine shards skip Wi-Fi weight pushes.
+pub fn rpc_tensor_cache_dir() -> PathBuf {
+    home_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(".cache")
+        .join("scalattice")
+        .join("rpc-tensor-cache")
+}
+
 pub fn agent_log_path() -> Result<PathBuf> {
     #[cfg(windows)]
     {

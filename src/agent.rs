@@ -144,6 +144,8 @@ struct SessionState {
     warm_slot_ids: Option<Vec<String>>,
     /// Inbound cloud→agent tier-2.5 state chunks keyed by invoke id.
     inbound_split_state: HashMap<String, InboundSplitState>,
+    /// Last cloud `placedPieces` for this machine (ready/pong).
+    placed_pieces: Vec<crate::protocol::PlacedPiece>,
 }
 
 struct InboundSplitState {
@@ -194,6 +196,7 @@ impl SessionState {
             warm_runtime_model: None,
             warm_slot_ids: None,
             inbound_split_state: HashMap::new(),
+            placed_pieces: Vec::new(),
         }
     }
 
@@ -539,11 +542,60 @@ impl SessionState {
         self.logged_download_blockers = false;
         self.last_sync_token = None;
         self.prune_disabled_model_weights();
+        self.rebind_lattice_pieces();
         if !same_ids {
             info!(
                 catalog_models = self.catalog.len(),
                 "applied live catalog update"
             );
+        }
+    }
+
+    /// Adopt cloud Lattice disk placement and bind any on-disk GGUF that matches.
+    fn apply_placed_pieces(&mut self, pieces: Vec<crate::protocol::PlacedPiece>) {
+        self.placed_pieces = pieces;
+        let specs: Vec<crate::lattice_piece::PlacedPieceSpec> = self
+            .placed_pieces
+            .iter()
+            .filter_map(|p| {
+                let model_id = p.model_id.trim();
+                let shard_id = p.shard_id.trim();
+                if model_id.is_empty() || shard_id.is_empty() {
+                    return None;
+                }
+                Some(crate::lattice_piece::PlacedPieceSpec {
+                    model_id: model_id.to_string(),
+                    shard_id: shard_id.to_string(),
+                    sha256: p.sha256.trim().to_ascii_lowercase(),
+                    filename: p.filename.trim().to_string(),
+                })
+            })
+            .collect();
+        crate::lattice_piece::set_placed_pieces(specs);
+        self.rebind_lattice_pieces();
+    }
+
+    fn rebind_lattice_pieces(&self) {
+        for model in &self.catalog {
+            if !self.is_model_enabled(&model.model_id) {
+                continue;
+            }
+            let has_placement = self
+                .placed_pieces
+                .iter()
+                .any(|p| p.model_id.trim() == model.model_id.trim());
+            if !has_placement && model.lattice_pieces.is_empty() {
+                continue;
+            }
+            if !self.catalog_ready_on_disk(model) {
+                continue;
+            }
+            if let Err(err) = crate::lattice_piece::assign_from_catalog(model) {
+                warn!(
+                    "lattice piece assign for {}: {err:#}",
+                    model.model_id
+                );
+            }
         }
     }
 
@@ -606,6 +658,7 @@ impl SessionState {
             vision_max_image_side_px: None,
             vision_max_image_pixels: None,
             weights: None,
+        lattice_pieces: Vec::new(),
         };
 
         let exact = self.catalog.iter().find(|m| m.model_id == model_id);
@@ -686,6 +739,17 @@ impl SessionState {
         }
         let mut trash = Vec::new();
         for model_id in model_ids {
+            // A stale purge must not delete a model the server has enabled again.
+            if self.is_model_enabled(model_id)
+                || self.catalog.iter().any(|model| {
+                    self.is_model_enabled(&model.model_id)
+                        && (model.model_id == *model_id
+                            || model.runtime_model.trim() == model_id.as_str())
+                })
+            {
+                info!("skipping purge for {model_id}; model is enabled");
+                continue;
+            }
             let runtime_model = self.runtime_for_model_id(model_id);
             let mut staged = Vec::new();
             if let Some(model) = self.catalog.iter().find(|m| m.model_id == *model_id) {
@@ -707,6 +771,9 @@ impl SessionState {
                         }
                     }
                 }
+            }
+            if let Some(live) = crate::models::resolve_model_gguf(&runtime_model) {
+                crate::lattice_piece::clear_piece_if_path(&live);
             }
             if let Some(path) = stage_purge_model_weights(&runtime_model) {
                 staged.push(path);
@@ -787,6 +854,9 @@ impl SessionState {
             return;
         };
         self.runtime_policy = policy.clone();
+        if !policy.lattice_ticket_secret.trim().is_empty() {
+            crate::lattice_ticket::set_cloud_ticket_secret(&policy.lattice_ticket_secret);
+        }
         if let Some(supervisor) = self.supervisor.as_ref() {
             supervisor.set_cancel_grace_ms(self.runtime_policy.cancel_grace().as_millis() as u64);
         }
@@ -1019,6 +1089,8 @@ impl SessionState {
         // stops claiming work that would be abandoned on restart.
         let idle_slots = if draining { 0 } else { self.cached_idle_slots };
 
+        // Slot workers own localhost GGML-RPC; fabric readiness comes from registered ports.
+
         let mut runtime = build_runtime(
             self.job_state,
             self.active_job_id.clone(),
@@ -1116,6 +1188,16 @@ pub async fn run_agent(mut config: AgentConfig) -> Result<()> {
     info!("{}", crate::specs::status_line(&specs));
     sweep_staged_purge_dirs();
     crate::image::sweep_staged_image_purge_dirs();
+    // Pre-seed RPC weight hash cache for every ready GGUF so the first
+    // cross-machine shard skips Wi-Fi pushes.
+    {
+        let ready = crate::models::list_cached_runtime_models();
+        for runtime in ready {
+            if let Some(path) = crate::models::resolve_model_gguf(&runtime) {
+                crate::llm::spawn_prime_runtime_model(runtime, path);
+            }
+        }
+    }
 
     let supervisor = match Supervisor::start(&specs.compute_devices).await {
         Ok(supervisor) => supervisor,
@@ -1474,6 +1556,8 @@ async fn run_agent_session(
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut logs_flush = interval(Duration::from_secs(1));
     logs_flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut fabric_flush = interval(Duration::from_millis(50));
+    fabric_flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut token_poll = interval(Duration::from_secs(1));
     token_poll.tick().await;
     let mut stale_check = interval(Duration::from_secs(15));
@@ -1532,6 +1616,10 @@ async fn run_agent_session(
                 if crate::cloud_log::is_streaming() {
                     let _ = flush_live_logs(&write).await;
                 }
+            }
+            _ = fabric_flush.tick() => {
+                liveness.tick();
+                let _ = flush_fabric_outbox(&write).await;
             }
             _ = heartbeat.tick() => {
                 liveness.tick();
@@ -2077,6 +2165,7 @@ async fn handle_server_message(
                         // Catalog before policy: policy sync reads the catalog.
                         guard.catalog = ready.catalog.clone();
                         let cancelled = guard.apply_model_policy(&ready.enabled_models);
+                        guard.apply_placed_pieces(ready.placed_pieces.clone());
                         guard.warm_runtime_model = ready
                             .warm_runtime_model
                             .as_deref()
@@ -2189,6 +2278,20 @@ async fn handle_server_message(
                         }
                     }
                 }
+                "fabric_offer" | "fabric_ready" | "fabric_reject" | "fabric_frame" | "fabric_close" => {
+                    let kind = env.kind.clone();
+                    let value: serde_json::Value = match serde_json::from_slice(data) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!("malformed fabric message ({kind}): {err}");
+                            return Ok(());
+                        }
+                    };
+                    if let Err(err) = crate::llm::handle_fabric_message(&kind, &value) {
+                        warn!("fabric handler ({kind}): {err:#}");
+                    }
+                    let _ = flush_fabric_outbox(write).await;
+                }
                 "invoke_split" => {
                     let invoke = match parse_invoke_split(data) {
                         Ok(msg) => msg,
@@ -2262,6 +2365,9 @@ async fn handle_server_message(
                             guard.apply_cloud_ws_max_bytes(pong.max_ws_message_bytes);
                             guard.apply_runtime_policy(pong.agent_runtime_policy.as_ref());
                             let cancelled_policy = guard.apply_model_policy(&pong.enabled_models);
+                            if let Some(pieces) = pong.placed_pieces.clone() {
+                                guard.apply_placed_pieces(pieces);
+                            }
                             let cancelled_purge =
                                 guard.cancel_installs_for_purge(&pong.purge_models);
                             guard.apply_max_completion_tokens(pong.max_completion_tokens);
@@ -2291,7 +2397,14 @@ async fn handle_server_message(
                         };
                         let trash = {
                             let mut guard = state.lock().await;
-                            let trash = guard.apply_purge_models(&pong.purge_models);
+                            // Purge only after the cancelled download has closed its file.
+                            // Renaming the directory while the writer is still open leaves
+                            // the download filling a deleted inode.
+                            let trash = if wait_sync.is_none() {
+                                guard.apply_purge_models(&pong.purge_models)
+                            } else {
+                                Vec::new()
+                            };
                             if wait_sync.is_none() {
                                 guard.sync_model_weights(hf_token.clone(), &config.token);
                             }
@@ -2302,11 +2415,17 @@ async fn handle_server_message(
                         if let Some(flag) = wait_sync {
                             let state_sync = state.clone();
                             let token_sync = config.token.clone();
+                            let purge_models = pong.purge_models.clone();
                             tokio::spawn(async move {
                                 wait_for_catalog_sync_idle(&flag).await;
-                                let mut guard = state_sync.lock().await;
-                                guard.sync_model_weights(hf_token, &token_sync);
-                                guard.persist_local_state();
+                                let trash = {
+                                    let mut guard = state_sync.lock().await;
+                                    let trash = guard.apply_purge_models(&purge_models);
+                                    guard.sync_model_weights(hf_token, &token_sync);
+                                    guard.persist_local_state();
+                                    trash
+                                };
+                                spawn_delete_staged_dirs(trash);
                             });
                         }
                         spawn_delete_staged_dirs(trash);
@@ -2416,6 +2535,27 @@ async fn handle_logs_subscribe(write: &SharedWsWrite, action: &str, verbose: boo
         lines,
     };
     let _ = ws_send_text(write, &serde_json::to_string(&batch)?).await;
+    Ok(())
+}
+
+async fn flush_fabric_outbox(write: &SharedWsWrite) -> Result<()> {
+    let msgs = crate::llm::drain_fabric_outbox();
+    let started = Instant::now();
+    for (idx, msg) in msgs.iter().enumerate() {
+        let text = serde_json::to_string(msg)?;
+        if let Err(err) = ws_send_text(write, &text).await {
+            warn!("fabric frame send failed: {err:#}");
+            crate::llm::requeue_fabric_outbox(msgs[idx..].to_vec());
+            return Ok(());
+        }
+        // A long flush used to hold the websocket loop past the 180s wedge
+        // exit, which restarted the agent in the middle of a shard upload.
+        EVENT_LOOP_LAST_TICK_MS.store(liveness_now_ms(), Ordering::Relaxed);
+        if started.elapsed() >= Duration::from_millis(200) && idx + 1 < msgs.len() {
+            crate::llm::requeue_fabric_outbox(msgs[idx + 1..].to_vec());
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -2649,6 +2789,51 @@ async fn respond_invoke(
         "invoke {} · model {} · runtime {} · stream={}",
         invoke.id, invoke.model_id, invoke.runtime_model, invoke.stream
     );
+    if !invoke.lattice_ticket.trim().is_empty() {
+        if let Err(err) = crate::lattice_ticket::verify_ticket(
+            invoke.lattice_ticket.trim(),
+            &invoke.model_id,
+            invoke.lattice_shard_id.trim(),
+            invoke.lattice_sha256.trim(),
+        ) {
+            warn!("lattice ticket rejected for invoke {}: {err:#}", invoke.id);
+            let msg = InvokeErrorMessage {
+                kind: "invoke_error",
+                id: invoke.id.clone(),
+                error: if err.to_string().contains("lattice_ticket_secret_unset") {
+                    "lattice_ticket_secret_unset".into()
+                } else {
+                    "lattice_ticket_invalid".into()
+                },
+                detail: Some(err.to_string()),
+                slot_id: None,
+            };
+            let _ = ws_send_text(write, &serde_json::to_string(&msg)?).await;
+            return Ok(());
+        }
+        if !invoke.lattice_shard_id.trim().is_empty() {
+            if let Err(err) = crate::lattice_piece::admit_for_invoke(
+                &invoke.model_id,
+                &invoke.runtime_model,
+                invoke.lattice_shard_id.trim(),
+                invoke.lattice_sha256.trim(),
+            ) {
+                warn!(
+                    "lattice piece admit for invoke {} shard={}: {err:#}",
+                    invoke.id, invoke.lattice_shard_id
+                );
+                let msg = InvokeErrorMessage {
+                    kind: "invoke_error",
+                    id: invoke.id.clone(),
+                    error: "lattice_piece_rejected".into(),
+                    detail: Some(err.to_string()),
+                    slot_id: None,
+                };
+                let _ = ws_send_text(write, &serde_json::to_string(&msg)?).await;
+                return Ok(());
+            }
+        }
+    }
     // Push the invoke line to live cloud logs immediately (don't wait for the 1s ticker).
     let _ = flush_live_logs(write).await;
 
@@ -3129,6 +3314,36 @@ async fn respond_invoke(
             return Ok(());
         }
 
+        let mut rpc_peers = invoke.lattice_rpc_peers.clone();
+        if !invoke.lattice_fabric_peers.is_empty() {
+            let fabric_peers = invoke.lattice_fabric_peers.clone();
+            // Keep the WS loop free to relay fabric_* while dials wait.
+            let opened = tokio::task::spawn_blocking(move || {
+                crate::llm::open_coordinator_peers(&fabric_peers)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("fabric dial join: {e}")));
+            match opened {
+                Ok(local) => {
+                    info!(peers = local.len(), "lattice fabric tunnels ready");
+                    rpc_peers.extend(local);
+                }
+                Err(err) => {
+                    warn!("lattice fabric dial failed for invoke {}: {err:#}", invoke_id);
+                    let msg = InvokeErrorMessage {
+                        kind: "invoke_error",
+                        id: invoke_id.clone(),
+                        error: "lattice_fabric_failed".to_string(),
+                        detail: Some(format!("{err:#}")),
+                        slot_id: None,
+                    };
+                    drop(delta_tx);
+                    let _ = delta_writer.await;
+                    let _ = ws_send_text(write, &serde_json::to_string(&msg)?).await;
+                    return Ok(());
+                }
+            }
+        }
         let invoke_out = supervisor
             .invoke(
                 &invoke.id,
@@ -3150,8 +3365,12 @@ async fn respond_invoke(
                 },
                 invoke.n_ctx,
                 &invoke.controls,
+                &rpc_peers,
             )
             .await;
+        if !invoke.lattice_fabric_peers.is_empty() {
+            crate::llm::close_coordinator_peers();
+        }
         drop(delta_tx);
         let _ = delta_writer.await;
         supervisor.clear_job_progress(&invoke_id);

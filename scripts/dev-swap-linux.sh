@@ -98,15 +98,25 @@ configure_ws_target() {
     rm -f "${CFG_DIR}/dev-local"
   else
     local ws="${SCALATTICE_WS_URL:-$LOCAL_WS_DEFAULT}"
-    # Port is optional; host must be loopback (agent enforces the same).
-    if ! [[ "$ws" =~ ^ws://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$) ]]; then
-      echo "error: SCALATTICE_WS_URL must be loopback ws:// (got: $ws)" >&2
-      echo "       agent rejects non-loopback / wss overrides for safety." >&2
+    # Loopback always OK. Private LAN ws:// only with SCALATTICE_TEST_ALLOW_PRIVATE_WS=1.
+    local allow_private="${SCALATTICE_TEST_ALLOW_PRIVATE_WS:-}"
+    if [[ "$ws" =~ ^ws://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$) ]]; then
+      remove_env_key "$SYSTEMD_ENV" "SCALATTICE_TEST_ALLOW_PRIVATE_WS"
+      remove_env_key "$AGENT_ENV" "SCALATTICE_TEST_ALLOW_PRIVATE_WS"
+    elif [[ "$ws" =~ ^ws://(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.) ]] && \
+         [[ "${allow_private,,}" =~ ^(1|true|yes|on)$ ]]; then
+      upsert_env_key "$SYSTEMD_ENV" "SCALATTICE_TEST_ALLOW_PRIVATE_WS" "1"
+      upsert_env_key "$AGENT_ENV" "SCALATTICE_TEST_ALLOW_PRIVATE_WS" "1"
+    else
+      echo "error: SCALATTICE_WS_URL must be loopback ws://, or private LAN ws:// with SCALATTICE_TEST_ALLOW_PRIVATE_WS=1 (got: $ws)" >&2
       exit 1
     fi
     echo "==> local mode: SCALATTICE_WS_URL=$ws"
     upsert_env_key "$SYSTEMD_ENV" "SCALATTICE_WS_URL" "$ws"
     upsert_env_key "$AGENT_ENV" "SCALATTICE_WS_URL" "$ws"
+    # Drop obsolete force-spec flag from older canaries.
+    remove_env_key "$SYSTEMD_ENV" "SCALATTICE_LATTICE_SPEC"
+    remove_env_key "$AGENT_ENV" "SCALATTICE_LATTICE_SPEC"
     date -u +%Y-%m-%dT%H:%M:%SZ >"${CFG_DIR}/dev-local"
   fi
 
@@ -154,7 +164,19 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     find "$d" -maxdepth 1 \( -name 'libggml*' -o -name 'libllama*' \) \
       \( -type l -o -type f \) -delete 2>/dev/null || true
   done
-  echo "==> cargo build --release --features gpu"
+  # Cross-machine shard fabric needs the ggml-rpc backend.
+  export GGML_RPC=ON
+  # Flip cached OFF → ON without wiping the CUDA object tree (20+ min rebuild).
+  while IFS= read -r -d '' cache; do
+    if grep -q '^GGML_RPC:BOOL=OFF' "$cache" 2>/dev/null; then
+      sed -i 's/^GGML_RPC:BOOL=OFF/GGML_RPC:BOOL=ON/' "$cache"
+      echo "==> flipped GGML_RPC=ON in $cache"
+    fi
+  done < <(find "${CARGO_TARGET_DIR:-target}" -path '*llama-cpp-sys-2*/out/build/CMakeCache.txt' -print0 2>/dev/null)
+  # 1 MiB HASH_THRESHOLD; clean stale libggml-rpc.so if needed.
+  chmod +x ./scripts/ensure-rpc-hash-threshold.sh
+  ./scripts/ensure-rpc-hash-threshold.sh
+  echo "==> cargo build --release --features gpu (GGML_RPC=$GGML_RPC)"
   cargo build --release --features gpu
 else
   echo "==> skipping build (--skip-build)"
@@ -207,13 +229,18 @@ stop_all_agents() {
   echo "==> stopping every agent runtime (systemd + strays) so only one can own the GPUs"
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user stop "$WATCHDOG_TIMER" 2>/dev/null || true
+    systemctl --user stop scalattice-agent-watchdog.service 2>/dev/null || true
     systemctl --user stop "$UNIT" 2>/dev/null || true
   fi
   kill_agent_tree -TERM
   # Drop stale flock holder pid file; next start recreates it.
   rm -f "${CFG_DIR}/agent.runtime.lock"
   local i
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    # Restart=always can bring the old binary back while this loop is killing it.
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user stop "$UNIT" 2>/dev/null || true
+    fi
     local n
     n="$(count_agent_runtimes)"
     local slots
@@ -221,7 +248,13 @@ stop_all_agents() {
     slots="$(pgrep -f 'scalattice-slot-' 2>/dev/null | wc -l | tr -d ' ' || true)"
     slots="${slots:-0}"
     if [[ "$n" -eq 0 && "$slots" -eq 0 ]]; then
-      break
+      sleep 0.4
+      n="$(count_agent_runtimes)"
+      slots="$(pgrep -f 'scalattice-slot-' 2>/dev/null | wc -l | tr -d ' ' || true)"
+      slots="${slots:-0}"
+      if [[ "$n" -eq 0 && "$slots" -eq 0 ]]; then
+        break
+      fi
     fi
     echo "    waiting for agent exit… (parents=$n slots=$slots)"
     kill_agent_tree -KILL
@@ -260,6 +293,18 @@ cp -f "$SRC" "$DEST"
 chmod +x "$DEST"
 # Drop stale role hardlinks (old inode) so the new binary recreates them.
 rm -f "$(dirname "$DEST")"/scalattice-slot-* "$(dirname "$DEST")"/scalattice-tray 2>/dev/null || true
+
+# Sync dynamic ggml backends (incl. libggml-rpc.so) next to LD_LIBRARY_PATH.
+backend_src=$(find target/release/build -type d -path '*/llama-cpp-sys-2*/out/backends' 2>/dev/null | head -1 || true)
+backend_dst="${HOME}/.local/lib/scalattice/backends"
+if [[ -n "$backend_src" && -d "$backend_src" ]]; then
+  echo "==> install ggml backends -> $backend_dst"
+  mkdir -p "$backend_dst"
+  cp -a "$backend_src"/. "$backend_dst"/
+  if [[ ! -f "$backend_dst/libggml-rpc.so" ]]; then
+    echo "warning: libggml-rpc.so missing after install (build with GGML_RPC=ON)" >&2
+  fi
+fi
 
 # Image and speech are separate programs the agent starts. They cannot be
 # linked into the agent binary (each has its own ggml, and CUDA stays out of

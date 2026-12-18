@@ -54,6 +54,21 @@ pub fn run_worker(config_json: &str) -> Result<()> {
         }
     }
 
+    // Per-slot localhost GGML-RPC for Scalattice Shard Fabric termination.
+    // CPU slots must not expose the NVIDIA card via Vulkan (double-claim).
+    let may_listen_rpc = matches!(
+        boot.card.strategy,
+        PoolStrategy::Single
+            | PoolStrategy::TensorParallel
+            | PoolStrategy::Vulkan
+            | PoolStrategy::Metal
+    );
+    if may_listen_rpc {
+        if let Some(ep) = crate::llm::ensure_listener() {
+            info!(slot = %boot.slot_id, endpoint = %ep, "slot RPC listener ready");
+        }
+    }
+
     let busy = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel::<WorkerRequest>(4);
     // Dedicated stdin reader so Cancel can arrive while invoke is blocked in llama.cpp.
@@ -147,13 +162,19 @@ fn handle_request(
     stdout: &mut impl Write,
 ) -> Result<()> {
     match req {
-        WorkerRequest::Ping { id } => write_response(
-            stdout,
-            &WorkerResponse::Pong {
-                id,
-                incompatible: crate::specs::accelerator_runtime_incompatible(),
-            },
-        ),
+        WorkerRequest::Ping { id } => {
+            let rpc_port = crate::llm::advertised_endpoint()
+                .and_then(|ep| ep.rsplit(':').next()?.parse().ok())
+                .unwrap_or(0);
+            write_response(
+                stdout,
+                &WorkerResponse::Pong {
+                    id,
+                    incompatible: crate::specs::accelerator_runtime_incompatible(),
+                    rpc_port,
+                },
+            )
+        }
         WorkerRequest::Shutdown { id } => {
             evict_all();
             write_response(stdout, &WorkerResponse::Ok { id })
@@ -210,6 +231,7 @@ fn handle_request(
             short_completion_cutoff,
             controls,
             selection,
+            lattice_rpc_peers,
         } => {
             busy.store(true, Ordering::Relaxed);
             INVOKE_CANCEL.store(false, Ordering::Release);
@@ -230,6 +252,7 @@ fn handle_request(
                 short_completion_cutoff,
                 controls,
                 selection,
+                lattice_rpc_peers,
                 stdout,
             );
             if let Ok(mut guard) = ACTIVE_INVOKE_ID.lock() {
@@ -256,6 +279,7 @@ fn run_invoke(
     short_completion_cutoff: String,
     controls: Vec<crate::protocol::ControlSpec>,
     selection: crate::protocol::ControlSelection,
+    lattice_rpc_peers: Vec<String>,
     stdout: &mut impl Write,
 ) -> Result<()> {
     let job_id = id.to_string();
@@ -282,6 +306,46 @@ fn run_invoke(
                 model = %runtime_model,
                 "worker invoke accepted"
             );
+            if !lattice_rpc_peers.is_empty() {
+                match crate::llm::attach_peers(&lattice_rpc_peers) {
+                    Ok(n) => {
+                        crate::llm::set_shard_coordinator(true);
+                        let live = crate::llm::rpc_device_endpoints();
+                        let stale: Vec<String> = live
+                            .into_iter()
+                            .filter(|ep| {
+                                !lattice_rpc_peers
+                                    .iter()
+                                    .any(|peer| peer.trim() == ep.as_str())
+                            })
+                            .collect();
+                        if !stale.is_empty() {
+                            crate::llm::set_shard_coordinator(false);
+                            anyhow::bail!(
+                                "lattice_rpc_stale_endpoint: worker still has {}",
+                                stale.join(",")
+                            );
+                        }
+                        let rpc_devices = crate::llm::rpc_device_indices();
+                        if rpc_devices.is_empty() {
+                            crate::llm::set_shard_coordinator(false);
+                            anyhow::bail!("lattice_rpc_devices_missing");
+                        }
+                        info!(
+                            peers = lattice_rpc_peers.len(),
+                            newly_attached = n,
+                            rpc_devices = rpc_devices.len(),
+                            "lattice RPC peers ready for shard load"
+                        );
+                    }
+                    Err(err) => {
+                        crate::llm::set_shard_coordinator(false);
+                        return Err(err).context("attach lattice RPC peers");
+                    }
+                }
+            } else {
+                crate::llm::set_shard_coordinator(false);
+            }
             let model_path = resolve_model_gguf(runtime_model)
                 .with_context(|| format!("model weights not found for {runtime_model}"))?;
             info!(
@@ -314,7 +378,7 @@ fn run_invoke(
                 selection,
             };
             crate::llm::report_work_progress("start", 0.0);
-            generate_with_callback_cancellable(
+            let out = generate_with_callback_cancellable(
                 &config,
                 |piece| {
                     if piece.is_empty() {
@@ -331,7 +395,9 @@ fn run_invoke(
                     }
                 },
                 || INVOKE_CANCEL.load(Ordering::Acquire),
-            )
+            );
+            crate::llm::set_shard_coordinator(false);
+            out
         },
     );
 
