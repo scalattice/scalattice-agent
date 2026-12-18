@@ -97,8 +97,12 @@ pub fn placement_for_required_slot(
                 .filter(|s| s.tp_group.as_deref() == Some(group_id))
                 .collect();
             if siblings.len() > 1 {
+                // A job-sized window (n_ctx > 0) is judged on its own need; the
+                // catalog floor is the full-window figure and would bar small pods.
                 let min_vram = if need_vision {
                     image_job_min_vram_gb(model)
+                } else if n_ctx > 0 {
+                    0
                 } else {
                     hosting_min_vram_gb(model)
                 };
@@ -115,9 +119,17 @@ pub fn placement_for_required_slot(
                         .iter()
                         .flat_map(|s| s.cuda_visible.iter().copied())
                         .collect();
-                    if let Ok(tp_card) =
-                        crate::compute_pool::build_tp_card_for_group(devices, &phys_ids)
-                    {
+                    let built = crate::compute_pool::build_tp_card_for_group(devices, &phys_ids);
+                    debug!(
+                        pin = %slot.id,
+                        group = %group_id,
+                        phys = ?phys_ids,
+                        pool_gb = built.as_ref().map(|c| c.total_vram_gb).unwrap_or(0),
+                        min_vram,
+                        err = built.as_ref().err().map(|e| e.to_string()).unwrap_or_default(),
+                        "placement: pin cannot fully host; checking pod"
+                    );
+                    if let Ok(tp_card) = built {
                         if tp_card.strategy == PoolStrategy::TensorParallel {
                             let tp_can_full = vram_can_gpu_full_at(
                                 f64::from(tp_card.total_vram_gb),
@@ -865,6 +877,7 @@ mod tests {
             vision_max_image_side_px: None,
             vision_max_image_pixels: None,
             weights: None,
+        lattice_pieces: Vec::new(),
         }
     }
 
@@ -1064,9 +1077,34 @@ mod tests {
         let m = model(4.0, 4.68);
         let on_cpu = placement_for_required_slot(&plan, "cpu-0", &devices, &m, false, 0).unwrap();
         assert_eq!(on_cpu.slot_ids, vec!["cpu-0".to_string()]);
-        let on_gpu = placement_for_required_slot(&plan, "cuda-0", &devices, &m, false, 0).unwrap();
-        assert_eq!(on_gpu.slot_ids, vec!["cuda-0".to_string()]);
+        let on_big = placement_for_required_slot(&plan, "cuda-1", &devices, &m, false, 0).unwrap();
+        assert_eq!(on_big.slot_ids, vec!["cuda-1".to_string()]);
+        assert!(!on_big.use_tp_worker);
+        // Mixed cards share one pod group: a pin too small to fully host expands.
+        let on_small =
+            placement_for_required_slot(&plan, "cuda-0", &devices, &m, false, 0).unwrap();
+        assert!(on_small.use_tp_worker);
+        assert_eq!(on_small.slot_ids.len(), 2);
         assert!(placement_for_required_slot(&plan, "cuda-99", &devices, &m, false, 0).is_none());
+    }
+
+    #[test]
+    fn mixed_4gb_pair_expands_pin_to_pod_for_short_job() {
+        let mut devices = mixed_1660_3080();
+        devices[0].name = "GTX 1650 SUPER".into();
+        devices[0].vram_gb = Some(4);
+        devices[1].name = "GTX 1050 Ti".into();
+        devices[1].vram_gb = Some(4);
+        let plan = build_compute_slots(&devices).unwrap();
+        let mut m = model(4.0, 5.0);
+        m.max_context_tokens = 40960;
+        m.min_vram_gb = Some(11.0);
+        m.gpu_full_vram_gb = Some(10.7);
+        m.kv_cache_gb = Some(4.6);
+        let need = crate::models::gpu_full_host_need_gb_at(&m, false, 600);
+        let pod = placement_for_required_slot(&plan, "cuda-0", &devices, &m, false, 600).unwrap();
+        assert!(pod.use_tp_worker, "need {need} GB should fit 8 GB pod, got {:?}", pod.slot_ids);
+        assert_eq!(pod.slot_ids.len(), 2);
     }
 
     fn twin_4090() -> [ComputeDevice; 3] {
@@ -1516,6 +1554,7 @@ mod tests {
             vision_max_image_side_px: None,
             vision_max_image_pixels: None,
             weights: None,
+        lattice_pieces: Vec::new(),
         }
     }
 

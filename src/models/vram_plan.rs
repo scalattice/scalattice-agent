@@ -193,6 +193,7 @@ mod tests {
             vision_max_image_side_px: None,
             vision_max_image_pixels: None,
             weights: None,
+        lattice_pieces: Vec::new(),
         };
         assert_eq!(job_n_ctx(&m, false), 32768);
         m.job_kind = "image".into();

@@ -287,6 +287,7 @@ pub fn stage_purge_model_weights(runtime_model: &str) -> Option<PathBuf> {
     if let Some(path) = resolve_model_gguf(runtime_model) {
         crate::llm::evict_all_for_path(&path);
     }
+    crate::llm::prune_rpc_cache_for_runtime(runtime_model);
     clear_weight_health(runtime_model);
 
     let dir = model_cache_dir(runtime_model);

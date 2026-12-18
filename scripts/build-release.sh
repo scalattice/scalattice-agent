@@ -35,6 +35,9 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
+chmod +x scripts/assert-prod-safe.sh
+scripts/assert-prod-safe.sh
+
 if [[ ! -f Cargo.lock ]]; then
   echo "==> Generating Cargo.lock (commit this file; it keeps CI cache warm)"
   cargo generate-lockfile
@@ -83,6 +86,17 @@ EOF
   exit 1
 fi
 export PATH="${CUDA_PATH}/bin:${PATH}"
+
+# Cross-machine shard fabric needs ggml-rpc (CMake default is OFF).
+export GGML_RPC="${GGML_RPC:-ON}"
+while IFS= read -r -d '' cache; do
+  if grep -q '^GGML_RPC:BOOL=OFF' "$cache" 2>/dev/null; then
+    echo "==> cleared llama.cpp cache with GGML_RPC=OFF"
+    rm -rf "$(dirname "$cache")"
+  fi
+done < <(find "${CARGO_TARGET_DIR:-target}" -path '*llama-cpp-sys-2*/out/build/CMakeCache.txt' -print0 2>/dev/null)
+chmod +x scripts/ensure-rpc-hash-threshold.sh
+scripts/ensure-rpc-hash-threshold.sh
 
 # llama-cpp-sys-2 0.1.154 hard_links shared libs into the profile dir and panics
 # on AlreadyExists when rust-cache leaves soname stubs behind (broken symlinks

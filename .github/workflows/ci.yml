@@ -33,6 +33,11 @@ jobs:
           shared-key: ci-check-gate-jammy
           cache-targets: true
           cache-workspace-crates: true
+      - name: Assert production-safe lab gates
+        run: |
+          chmod +x scripts/assert-prod-safe.sh
+          ./scripts/assert-prod-safe.sh
+
       - name: cargo check
         env:
           CARGO_INCREMENTAL: "0"

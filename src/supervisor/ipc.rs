@@ -45,6 +45,9 @@ pub enum WorkerRequest {
         /// The request's choice for each control.
         #[serde(default)]
         selection: crate::protocol::ControlSelection,
+        /// Coordinator shard serve: remote GGML-RPC endpoints to attach before load.
+        #[serde(default)]
+        lattice_rpc_peers: Vec<String>,
     },
     Evict {
         id: String,
@@ -69,6 +72,9 @@ pub enum WorkerResponse {
         /// This slot's backend cannot run on the installed driver.
         #[serde(default)]
         incompatible: bool,
+        /// Localhost GGML-RPC port for fabric termination (0 = none).
+        #[serde(default)]
+        rpc_port: u16,
     },
     Ok {
         id: String,

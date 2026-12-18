@@ -47,6 +47,9 @@ pub struct AgentRuntimePolicy {
     /// How long the agent may wait for a cooperative cancel before hard-killing.
     #[serde(rename = "cancelGraceMs", default)]
     pub cancel_grace_ms: u64,
+    /// HMAC key for verifying lattice/fabric tickets (cloud-pushed).
+    #[serde(rename = "latticeTicketSecret", default)]
+    pub lattice_ticket_secret: String,
 }
 
 impl AgentRuntimePolicy {
@@ -161,6 +164,47 @@ pub struct CatalogModel {
     pub gpu_weights_vram_gb: Option<f64>,
     #[serde(default)]
     pub weights: Option<ModelWeights>,
+    /// Lattice recipe slices for this model (optional; placement may install one).
+    #[serde(rename = "latticePieces", default, deserialize_with = "null_as_empty_vec")]
+    pub lattice_pieces: Vec<CatalogLatticePiece>,
+}
+
+/// One Lattice catalog slice (shard id + integrity) from ready/pong catalog.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct CatalogLatticePiece {
+    #[serde(rename = "shardId", default)]
+    pub shard_id: String,
+    #[serde(rename = "sizeGb", default)]
+    pub size_gb: f64,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(rename = "roleHint", default)]
+    pub role_hint: String,
+    #[serde(default)]
+    pub layers: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(rename = "minVramGb", default)]
+    pub min_vram_gb: f64,
+}
+
+/// One Lattice disk placement row for this machine (ready/pong `placedPieces`).
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PlacedPiece {
+    #[serde(rename = "modelId", default)]
+    pub model_id: String,
+    #[serde(rename = "shardId", default)]
+    pub shard_id: String,
+    #[serde(rename = "sizeGb", default)]
+    pub size_gb: f64,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(rename = "roleHint", default)]
+    pub role_hint: String,
+    #[serde(default)]
+    pub layers: String,
+    #[serde(default)]
+    pub filename: String,
 }
 
 impl CatalogModel {
@@ -287,6 +331,9 @@ pub struct ReadyMessage {
     pub schedule: AgentSchedule,
     #[serde(rename = "agentRuntimePolicy", default)]
     pub agent_runtime_policy: Option<AgentRuntimePolicy>,
+    /// Lattice disk placement for this machine (present even when empty on new routers).
+    #[serde(rename = "placedPieces", default, deserialize_with = "null_as_empty_vec")]
+    pub placed_pieces: Vec<PlacedPiece>,
 }
 
 fn default_cpu_ram_headroom_gb() -> u32 {
@@ -326,6 +373,9 @@ pub struct PongMessage {
     /// Omitted on older servers. Present (even empty) replaces server slot blocks.
     #[serde(rename = "blockedSlots", default)]
     pub blocked_slots: Option<Vec<BlockedSlotGroup>>,
+    /// Omitted on older servers. Present (even empty) replaces Lattice disk placement.
+    #[serde(rename = "placedPieces", default)]
+    pub placed_pieces: Option<Vec<PlacedPiece>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -459,6 +509,20 @@ pub struct InvokeMessage {
     /// The request's choice for each of the model's controls (control name → option id).
     #[serde(default)]
     pub controls: ControlSelection,
+    /// Shard-pod admission (HMAC ticket + piece bind).
+    #[serde(default, rename = "latticeTicket")]
+    pub lattice_ticket: String,
+    #[serde(default, rename = "latticeShardId")]
+    pub lattice_shard_id: String,
+    #[serde(default, rename = "latticeSha256")]
+    pub lattice_sha256: String,
+    /// Coordinator-only: peer GGML-RPC endpoints (`host:port`) for parallel shard load.
+    /// Lab insecure path only — production uses `latticeFabricPeers`.
+    #[serde(default, rename = "latticeRpcPeers", deserialize_with = "null_as_empty_vec")]
+    pub lattice_rpc_peers: Vec<String>,
+    /// Coordinator-only: router-relayed fabric peers (opaque relay URLs, never peer IPs).
+    #[serde(default, rename = "latticeFabricPeers", deserialize_with = "null_as_empty_vec")]
+    pub lattice_fabric_peers: Vec<crate::llm::FabricPeer>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -948,6 +1012,20 @@ mod tests {
         assert!(msg.catalog.is_empty());
         assert!(msg.compute_devices.is_empty());
         assert!(msg.enabled_models.is_empty());
+        assert!(msg.placed_pieces.is_empty());
+    }
+
+    #[test]
+    fn pong_parses_placed_pieces() {
+        let msg: PongMessage = serde_json::from_str(
+            r#"{"type":"pong","placedPieces":[{"modelId":"m1","shardId":"s1","sha256":"abc"}]}"#,
+        )
+        .unwrap();
+        let pieces = msg.placed_pieces.expect("placedPieces present");
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].model_id, "m1");
+        assert_eq!(pieces[0].shard_id, "s1");
+        assert_eq!(pieces[0].sha256, "abc");
     }
 
     #[test]

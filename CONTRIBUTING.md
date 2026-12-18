@@ -111,3 +111,14 @@ Participation in issues and discussions is governed by our
 
 - Provider setup: [scalattice.cloud/providers](https://scalattice.cloud/providers)
 - General contact: [support@scalattice.com](mailto:support@scalattice.com)
+
+## Lab / private LAN (never production)
+
+Private LAN testing only — both gates required for naked LAN RPC:
+
+- `SCALATTICE_TEST_ALLOW_PRIVATE_WS=1`
+- `SCALATTICE_WS_URL=ws://<lan-ip>:8080/v1/providers/agent/ws`
+- optional `SCALATTICE_RPC_INSECURE=1` (refused on `wss://` / scalattice.cloud)
+
+Production Shard Fabric uses router-relayed `fabric://` peers only. CI runs
+`scripts/assert-prod-safe.sh` so packaging scripts cannot enable the lab gates.

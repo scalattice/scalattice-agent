@@ -194,41 +194,8 @@ jobs:
           set -euo pipefail
           export PATH="${CUDA_PATH}/bin:$PATH"
           nvcc --version
-          # Drop cached soname stubs before cargo; llama-cpp-sys-2 panics on EEXIST.
-          # Cargo 1.100: nth(3) → profile/build, so hard_link needs build/deps.
-          PROFILE=target/aarch64-unknown-linux-gnu/release
-          mkdir -p "${PROFILE}/deps" "${PROFILE}/build/deps"
-          rm -f \
-            "${PROFILE}"/libggml*.so* \
-            "${PROFILE}"/libllama*.so* \
-            "${PROFILE}"/libmtmd*.so* \
-            "${PROFILE}/deps"/libggml*.so* \
-            "${PROFILE}/deps"/libllama*.so* \
-            "${PROFILE}/deps"/libmtmd*.so* \
-            "${PROFILE}/build"/libggml*.so* \
-            "${PROFILE}/build"/libllama*.so* \
-            "${PROFILE}/build"/libmtmd*.so* \
-            "${PROFILE}/build/deps"/libggml*.so* \
-            "${PROFILE}/build/deps"/libllama*.so* \
-            "${PROFILE}/build/deps"/libmtmd*.so* \
-            2>/dev/null || true
-          cargo build --locked --release --target aarch64-unknown-linux-gnu --no-default-features --features arm-gpu
-          mkdir -p dist
-          cp target/aarch64-unknown-linux-gnu/release/scalattice-agent dist/
-          chmod +x scripts/bundle-release-libs.sh
-          scripts/bundle-release-libs.sh dist/scalattice-agent dist target/aarch64-unknown-linux-gnu/release
-          chmod +x scripts/build-stable-diffusion.sh scripts/build-tts.sh
-          scripts/build-stable-diffusion.sh
-          scripts/build-tts.sh
-          rm -rf dist/sd dist/tts
-          mkdir -p dist/sd dist/tts
-          cp -a native/sd/out/. dist/sd/
-          cp -a native/tts/out/. dist/tts/
-          tar_items=(scalattice-agent sd tts)
-          if [ -d dist/lib ]; then
-            tar_items+=(lib)
-          fi
-          tar -czf dist/scalattice-agent-aarch64-unknown-linux-gnu.tar.gz -C dist "${tar_items[@]}"
+          chmod +x scripts/build-release.sh scripts/bundle-release-libs.sh scripts/prune-cargo-target.sh scripts/ensure-rpc-hash-threshold.sh
+          ./scripts/build-release.sh aarch64-unknown-linux-gnu arm-gpu
       - name: Vet auto-update and remote restart
         env:
           CUDA_PATH: ${{ steps.cuda.outputs.cuda-path }}
@@ -269,6 +236,8 @@ jobs:
           # target is missing when llama.cpp regenerates. Chat does not use
           # llama.cpp's HTTPS client (LLAMA_CURL is already off).
           CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: "ON"
+          # Shard fabric needs ggml-rpc (CMake default is OFF).
+          GGML_RPC: "ON"
         run: |
           set -euo pipefail
           rustup target add aarch64-apple-darwin
@@ -288,6 +257,14 @@ jobs:
             "${PROFILE}/build/deps"/libllama*.dylib \
             "${PROFILE}/build/deps"/libmtmd*.dylib \
             2>/dev/null || true
+          while IFS= read -r -d '' cache; do
+            if grep -q '^GGML_RPC:BOOL=OFF' "$cache" 2>/dev/null; then
+              echo "==> cleared llama.cpp cache with GGML_RPC=OFF"
+              rm -rf "$(dirname "$cache")"
+            fi
+          done < <(find "${CARGO_TARGET_DIR:-target}" -path '*llama-cpp-sys-2*/out/build/CMakeCache.txt' -print0 2>/dev/null)
+          chmod +x scripts/ensure-rpc-hash-threshold.sh
+          scripts/ensure-rpc-hash-threshold.sh
           cargo build --locked --release --target aarch64-apple-darwin --no-default-features --features metal
           mkdir -p dist
           cp target/aarch64-apple-darwin/release/scalattice-agent dist/scalattice-agent

@@ -19,12 +19,22 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, Notify};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_req_id() -> String {
     format!("r{}", REQ_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Ephemeral localhost port reserved for a slot worker's GGML-RPC listener.
+fn allocate_slot_rpc_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+        .filter(|p| *p > 0)
+        .unwrap_or(50_052)
 }
 
 fn warm_model_weight_mb(runtime_model: &str) -> u64 {
@@ -95,6 +105,10 @@ pub struct SlotStatus {
     /// This process's share of device util (GPU SM/CU % or CPU %), when sampled.
     #[serde(rename = "utilPct", skip_serializing_if = "Option::is_none")]
     pub util_pct: Option<u8>,
+    /// Live free VRAM for this slot (GiB), from nvidia-smi total−used max.
+    /// Preferred over floor(device.total − device.used) on the server (WDDM).
+    #[serde(rename = "vramFreeGb", skip_serializing_if = "Option::is_none")]
+    pub vram_free_gb: Option<f64>,
 }
 
 /// Best-effort RSS for a worker pid. Used in slot status so the dashboard can
@@ -414,10 +428,13 @@ struct SlotCheckout {
     job_id: String,
     since: Instant,
     pid: Option<u32>,
-    /// System RAM this job still budgets (layer spill / KV-in-RAM / CPU load).
-    /// Cleared after ~15s once RSS usually reflects the load, so we do not
-    /// double-count against `detect_ram_used_gb`.
+    /// System RAM this job budgets (layer spill / KV-in-RAM / CPU load), held
+    /// for the whole checkout. `available_sys_ram_gb` nets this worker's RSS
+    /// out of OS "used" so the reservation is not double-counted.
     reserved_sys_ram_gb: u32,
+    /// GPU job with layers or KV in system RAM: it computes on CPU cores, so
+    /// the CPU slot must stay idle. Warm spills reserve 0 GB but still set this.
+    cpu_spill: bool,
     /// Residents at checkout time — status still reports these while the worker
     /// is out of the map for an in-flight invoke.
     loaded_models: Vec<String>,
@@ -431,13 +448,19 @@ struct SlotCheckout {
 pub struct JobCancel {
     flag: AtomicBool,
     notify: Notify,
+    registered: Instant,
 }
+
+/// An invoke spends up to this long in prep/placement before any checkout
+/// exists; younger cancel registrations are live work, not orphans.
+const JOB_PREP_GRACE: Duration = Duration::from_secs(60);
 
 impl JobCancel {
     fn new() -> Self {
         Self {
             flag: AtomicBool::new(false),
             notify: Notify::new(),
+            registered: Instant::now(),
         }
     }
 
@@ -474,6 +497,9 @@ pub struct Supervisor {
     /// job_id → (phase, pct 0..=1). Sync so invoke_progress callbacks can update it.
     job_progress: std::sync::Mutex<HashMap<String, (String, f32)>>,
     ram_gb: u32,
+    /// Held across "check free RAM → record reservation" so two slots cannot
+    /// both pass the check for the same RAM (concurrent spill / CPU jobs).
+    ram_ledger: Mutex<()>,
     /// On tight RAM, two concurrent GGUF mmaps OOM the box and drop the WebSocket.
     mmap_gate: Mutex<()>,
     occupancy: Mutex<OccupancyWatch>,
@@ -504,27 +530,48 @@ const WORKER_PREFILL_SILENCE: Duration = Duration::from_secs(180);
 const WORKER_CLOUD_KEEPALIVE: Duration = Duration::from_secs(15);
 /// Absolute wall from invoke start. Phase walls alone still let jobs run 45+ min
 /// and outlive clients (fleet: onsite / shunno / SJVL).
-const WORKER_INVOKE_DEADLINE: Duration = Duration::from_secs(12 * 60);
+/// Shard fabric uploads on Wi‑Fi can need ~15–20 minutes for a couple of GiB.
+const WORKER_INVOKE_DEADLINE: Duration = Duration::from_secs(20 * 60);
 /// Decode ceiling, measured from the first token. Slow cards with the cache in
 /// system RAM were still generating when 12 minutes cut them off.
 const WORKER_DECODE_WALL: Duration = Duration::from_secs(10 * 60);
 /// Cold weight load wall. Sharing the 12m prefill wall let LAPTOP/SJVL sit in
 /// `load_from_file` mmap with 1–2 GB free VRAM until the fleet 6m poll timeout.
 const WORKER_LOAD_WALL: Duration = Duration::from_secs(90);
+/// Shard loads copy remote layer weights over the fabric. A moving upload is
+/// slower than a local mmap; Wi‑Fi can need most of the invoke deadline.
+const WORKER_SHARD_LOAD_WALL: Duration = Duration::from_secs(18 * 60);
+/// llama.cpp prints nothing during SET_TENSOR. Without a longer silence the
+/// 180s load silence killed a live fabric upload after the remote buffer alloc.
+const WORKER_SHARD_LOAD_SILENCE: Duration = Duration::from_secs(18 * 60);
 /// No first token yet: hop as agent_busy so the router tries another machine
 /// instead of stacking invoke_timeout. Same rule for every accelerator — we do
 /// not special-case GPU SKUs (slow cards, wedged offload, bad drivers all hop).
 const WORKER_FIRST_TOKEN_HOP: Duration = Duration::from_secs(4 * 60);
 /// Must exceed invoke deadline or Full Debug reclaim kills mid-decode.
-const STUCK_CHECKOUT: Duration = Duration::from_secs(20 * 60);
+const STUCK_CHECKOUT: Duration = Duration::from_secs(30 * 60);
 
+/// System RAM never handed to jobs: the OS and the owner's apps keep at least
+/// 4 GB or 15% of RAM, whichever is larger.
+fn os_ram_floor_gb(ram_gb: u32) -> u32 {
+    (ram_gb.saturating_mul(15).div_ceil(100)).max(4)
+}
+
+#[cfg(test)]
 fn worker_silence_for_phase(phase: &str) -> Duration {
+    worker_silence_for_phase_kind(phase, false)
+}
+
+fn worker_silence_for_phase_kind(phase: &str, shard_load: bool) -> Duration {
     match phase.to_ascii_lowercase().as_str() {
         "decode" => WORKER_DECODE_SILENCE,
         // "start"/"load"/"evict" — opening, mmap, or tearing down a large GGUF can
         // sit quiet well past 30s (fleet: poorweave 27B unload → one-strike damage).
         // The phase wall below still caps a wedged progress-pinging mmap.
-        "prefill" | "context" | "load" | "start" | "evict" => WORKER_PREFILL_SILENCE,
+        "prefill" | "context" | "load" | "start" | "evict" | "resolve" if shard_load => {
+            WORKER_SHARD_LOAD_SILENCE
+        }
+        "prefill" | "context" | "load" | "start" | "evict" | "resolve" => WORKER_PREFILL_SILENCE,
         _ => WORKER_LOAD_SILENCE,
     }
 }
@@ -692,10 +739,11 @@ fn nvidia_slots_unusable(slots: &[ComputeSlot], unusable: &HashSet<String>) -> b
         .any(|slot| unusable.contains(&slot.id) && slot_requires_nvidia_cuda(slot))
 }
 
-fn worker_wall_for_phase(phase: &str) -> Duration {
+fn worker_wall_for_phase_kind(phase: &str, shard_load: bool) -> Duration {
     match phase.to_ascii_lowercase().as_str() {
         "decode" => WORKER_DECODE_WALL,
         // Evict is weight teardown (same class as cold load), not decode.
+        "load" | "start" | "evict" if shard_load => WORKER_SHARD_LOAD_WALL,
         "load" | "start" | "evict" => WORKER_LOAD_WALL,
         // prefill / context — soft hop before first token (not a 12‑minute burn)
         _ => WORKER_FIRST_TOKEN_HOP,
@@ -873,6 +921,7 @@ impl Supervisor {
             checkouts: Mutex::new(HashMap::new()),
             job_progress: std::sync::Mutex::new(HashMap::new()),
             ram_gb,
+            ram_ledger: Mutex::new(()),
             mmap_gate: Mutex::new(()),
             occupancy: Mutex::new(OccupancyWatch::new()),
             unusable_slots,
@@ -1324,7 +1373,7 @@ impl Supervisor {
     pub async fn cancel_all_invokes_and_drain(&self, timeout: Duration) -> usize {
         let n = self.cancel_all_invokes().await;
         let deadline = Instant::now() + timeout;
-        while self.has_in_flight_work().await {
+        while !self.checkouts.lock().await.is_empty() {
             if Instant::now() >= deadline {
                 let checkouts = self.checkouts.lock().await;
                 for (slot, checkout) in checkouts.iter() {
@@ -1397,7 +1446,14 @@ impl Supervisor {
     /// Cancel waiters alone do not count: a wedged invoke can leave orphans in
     /// `job_cancels` after workers are idle, which used to block Busy heal forever.
     pub async fn has_in_flight_work(&self) -> bool {
-        !self.checkouts.lock().await.is_empty()
+        if !self.checkouts.lock().await.is_empty() {
+            return true;
+        }
+        self.job_cancels
+            .lock()
+            .await
+            .values()
+            .any(|c| c.registered.elapsed() < JOB_PREP_GRACE)
     }
 
     /// Drop every cancel registration (after notify). Call when healing orphan Busy.
@@ -1431,9 +1487,16 @@ impl Supervisor {
                 since: Instant::now(),
                 pid,
                 reserved_sys_ram_gb,
+                cpu_spill: false,
                 loaded_models,
             },
         );
+    }
+
+    async fn mark_checkout_spill(&self, slot_id: &str) {
+        if let Some(c) = self.checkouts.lock().await.get_mut(slot_id) {
+            c.cpu_spill = true;
+        }
     }
 
     async fn clear_checkout(&self, slot_id: &str) {
@@ -1513,20 +1576,47 @@ impl Supervisor {
         )
     }
 
-    /// Live free RAM minus pending reservations from sibling slots that may
-    /// not yet show up in OS "used" (cold load race). Reservations older than
-    /// 15s are assumed reflected in RSS so we do not double-subtract.
+    /// RAM a new job may reserve: nameplate minus the OS/app floor, minus
+    /// foreign use (OS "used" without our reserving workers' RSS), minus every
+    /// live reservation for its job's whole lifetime. Counting reservations in
+    /// full (not RSS) keeps mmap'd spill weights, which OS "used" often omits,
+    /// from being handed to a second job.
     async fn available_sys_ram_gb(&self) -> u32 {
-        let used = crate::specs::detect_ram_used_gb().unwrap_or(0);
-        let pending: u32 = self
-            .checkouts
-            .lock()
-            .await
-            .values()
-            .filter(|c| c.since.elapsed() < Duration::from_secs(15))
-            .map(|c| c.reserved_sys_ram_gb)
-            .sum();
-        self.ram_gb.saturating_sub(used).saturating_sub(pending)
+        let used_mb = u64::from(crate::specs::detect_ram_used_gb().unwrap_or(0)) * 1024;
+        let (reserved_gb, ours_mb) = {
+            let checkouts = self.checkouts.lock().await;
+            let reserved: u32 = checkouts.values().map(|c| c.reserved_sys_ram_gb).sum();
+            let ours: u64 = checkouts
+                .values()
+                .filter(|c| c.reserved_sys_ram_gb > 0)
+                .filter_map(|c| c.pid)
+                .filter_map(process_rss_mb)
+                .map(u64::from)
+                .sum();
+            (reserved, ours)
+        };
+        let foreign_gb = (used_mb.saturating_sub(ours_mb) / 1024) as u32;
+        self.ram_gb
+            .saturating_sub(os_ram_floor_gb(self.ram_gb))
+            .saturating_sub(foreign_gb)
+            .saturating_sub(reserved_gb)
+    }
+
+    /// A GPU job spilling layers/KV to RAM runs those parts on CPU cores, so it
+    /// and a CPU-slot job must not run at once.
+    async fn spill_cpu_conflict(&self, slot_id: &str, spills: bool) -> Option<String> {
+        let checkouts = self.checkouts.lock().await;
+        if self.slot_is_cpu(slot_id) {
+            let spilling = checkouts
+                .iter()
+                .any(|(id, c)| !self.slot_is_cpu(id) && c.cpu_spill);
+            return spilling.then(|| "cpu cores are in use by a GPU job spilling to RAM".to_string());
+        }
+        if !spills {
+            return None;
+        }
+        let cpu_busy = checkouts.keys().any(|id| self.slot_is_cpu(id));
+        cpu_busy.then(|| "cpu slot is running a job; spilling to RAM would contend".to_string())
     }
 
     /// Put a worker back after invoke/warm. If reconcile already respawned a healthy
@@ -1568,12 +1658,26 @@ impl Supervisor {
                 checkouts.keys().cloned().collect()
             };
             let mut workers = self.workers.lock().await;
+            let mut dead = Vec::new();
             for (id, worker) in workers.iter_mut() {
                 if worker.busy && !checkout_ids.contains(id) {
                     warn!(slot = %id, "clearing orphan busy flag (worker idle in map)");
                     worker.busy = false;
                     recovered += 1;
                 }
+                // An exited worker returned to the map (failed warm/invoke) stays
+                // unhealthy forever otherwise; drop it so the missing-slot pass respawns.
+                // Live unhealthy workers (incompatible build) are left alone.
+                if !worker.healthy
+                    && !checkout_ids.contains(id)
+                    && matches!(worker.child.try_wait(), Ok(Some(_)))
+                {
+                    dead.push(id.clone());
+                }
+            }
+            for id in dead {
+                warn!(slot = %id, "removing exited unhealthy worker");
+                workers.remove(&id);
             }
         }
 
@@ -1591,6 +1695,7 @@ impl Supervisor {
                             since: c.since,
                             pid: c.pid,
                             reserved_sys_ram_gb: c.reserved_sys_ram_gb,
+                            cpu_spill: c.cpu_spill,
                             loaded_models: c.loaded_models.clone(),
                         },
                     )
@@ -1690,9 +1795,12 @@ impl Supervisor {
                 })
                 .collect()
         };
-        let checkout_meta: HashMap<String, (Vec<String>, String, Option<u32>)> = {
+        let (checkout_meta, spill_active): (HashMap<String, (Vec<String>, String, Option<u32>)>, bool) = {
             let checkouts = self.checkouts.lock().await;
-            checkouts
+            let spill_active = checkouts
+                .iter()
+                .any(|(id, c)| !self.slot_is_cpu(id) && c.cpu_spill);
+            let meta = checkouts
                 .iter()
                 .map(|(id, c)| {
                     (
@@ -1700,7 +1808,8 @@ impl Supervisor {
                         (c.loaded_models.clone(), c.job_id.clone(), c.pid),
                     )
                 })
-                .collect()
+                .collect();
+            (meta, spill_active)
         };
         let job_progress = self
             .job_progress
@@ -1730,6 +1839,7 @@ impl Supervisor {
         // Vendor CLIs (NVIDIA/AMD) + OS fallbacks (Windows PDH, Linux DRM).
         let vram_by_gpu_pid = crate::specs::live_process_vram_mb_by_gpu_pid(&interest_pids);
         let util_by_gpu_pid = crate::specs::live_process_util_pct_by_gpu_pid(&interest_pids);
+        let live_cuda = crate::specs::live_cuda_free_vram_by_index();
         self.plan
             .slots
             .iter()
@@ -1745,6 +1855,8 @@ impl Supervisor {
                 } else {
                     (true, true, Vec::new(), None, None)
                 };
+                // GPU spill is running on the CPU cores; advertise them as taken.
+                let busy = busy || (spill_active && spec.kind == "cpu");
                 let (progress_phase, progress_pct) = job_id
                     .and_then(|id| job_progress.get(&id).cloned())
                     .map(|(phase, pct)| (Some(phase), Some(pct)))
@@ -1766,6 +1878,7 @@ impl Supervisor {
                 } else {
                     pid.and_then(|p| process_accel_util_pct(p, &gpu_indices, &util_by_gpu_pid))
                 };
+                let vram_free_gb = slot_live_free_gb(spec, &live_cuda);
                 SlotStatus {
                     id: spec.id.clone(),
                     kind: spec.kind.clone(),
@@ -1784,6 +1897,7 @@ impl Supervisor {
                     rss_mb,
                     vram_used_mb,
                     util_pct,
+                    vram_free_gb,
                 }
             })
             .collect()
@@ -2099,9 +2213,11 @@ impl Supervisor {
         }
 
         let idle = self.idle_slot_ids().await;
+        let fabric_busy = crate::llm::peer_session_active();
         let targets: Vec<String> = idle
             .into_iter()
             .filter(|id| wanted.contains(id) && !occupied.contains(id))
+            .filter(|_| !fabric_busy)
             .collect();
         if targets.is_empty() {
             return Ok(false);
@@ -2202,6 +2318,7 @@ impl Supervisor {
         preferred_slot_id: Option<&str>,
         n_ctx_override: u32,
         selection: &crate::protocol::ControlSelection,
+        lattice_rpc_peers: &[String],
     ) -> Result<(String, u32, u32, InvokeTimings, String)> {
         let cancel = self.register_job_cancel(job_id).await;
         // Heal orphan busy/checkouts before placement. Race cancel against the
@@ -2314,7 +2431,7 @@ impl Supervisor {
                 // model needs the pooled VRAM. Refuse if any claimed sibling is busy.
                 if let Some(ref want) = required_slot {
                     let need_vision = crate::protocol::messages_have_images(messages);
-                    let Some(placement) = placement_for_required_slot(
+                    let Some(mut placement) = placement_for_required_slot(
                         &self.plan,
                         want,
                         &self.devices,
@@ -2328,6 +2445,39 @@ impl Supervisor {
                             format!("preferred slot {want} is not on this machine"),
                         ));
                     };
+                    debug!(
+                        slot = %want,
+                        n_ctx = n_ctx_override,
+                        pod = placement.use_tp_worker,
+                        need_gb = format!(
+                            "{:.2}",
+                            crate::models::gpu_full_host_need_gb_at(model, need_vision, n_ctx_override)
+                        ),
+                        "required slot placement"
+                    );
+                    // Pod needs every sibling. With one busy, the router meant the
+                    // pin alone (layer spill to RAM); the capacity gate below
+                    // still refuses if the pin cannot offload either.
+                    if placement.use_tp_worker {
+                        let mut sibling_busy = false;
+                        for sid in placement.slot_ids.iter().filter(|s| *s != want) {
+                            if self.claim_pin_slot_error(sid, &blocked, &occupied).await.is_some() {
+                                sibling_busy = true;
+                                break;
+                            }
+                        }
+                        if sibling_busy {
+                            if let Some(slot) = self.plan.slots.iter().find(|s| &s.id == want) {
+                                info!(slot = %want, "pod sibling busy; using pin alone");
+                                placement = Placement {
+                                    slot_ids: vec![slot.id.clone()],
+                                    card: slot.card.clone(),
+                                    cuda_visible: slot.cuda_visible.clone(),
+                                    use_tp_worker: false,
+                                };
+                            }
+                        }
+                    }
                     // Nameplate / live-free gate before claim. Router packing should
                     // avoid undersized pins (igpu for VL); without this we claim,
                     // emit progress, then die mid-load and stream cannot failover.
@@ -2601,6 +2751,7 @@ impl Supervisor {
                     &cancel,
                     n_ctx_override,
                     selection,
+                    lattice_rpc_peers,
                 )
                 .await
             } else {
@@ -2616,6 +2767,7 @@ impl Supervisor {
                     &cancel,
                     n_ctx_override,
                     selection,
+                    lattice_rpc_peers,
                 )
                 .await
             };
@@ -3077,6 +3229,7 @@ impl Supervisor {
         cancel: &JobCancel,
         n_ctx_override: u32,
         selection: &crate::protocol::ControlSelection,
+        lattice_rpc_peers: &[String],
     ) -> Result<(String, u32, u32, InvokeTimings, String)> {
         let slot_id = placement
             .slot_ids
@@ -3091,17 +3244,23 @@ impl Supervisor {
         );
         // Take worker out of the map so other slots can run in parallel
         // (busy flag was already set under the claim lock in invoke()).
+        // Record the checkout first: reconcile_slots respawns a slot that is in
+        // neither map, which spawned a second worker on the same GPU mid-claim.
+        self.mark_checkout(&slot_id, job_id, None, Vec::new()).await;
         let mut worker = {
             let mut workers = self.workers.lock().await;
             match workers.remove(&slot_id) {
                 Some(w) => w,
                 None => {
                     drop(workers);
+                    self.clear_checkout(&slot_id).await;
                     return Err(self.err_missing_slot_worker(&slot_id).await);
                 }
             }
         };
         let pid = worker.child.id();
+        self.mark_checkout(&slot_id, job_id, pid, worker.loaded_models.clone())
+            .await;
         let need_vision = crate::protocol::messages_have_images(messages);
         // Job/lease nCtx drives KV→RAM offload on mid-cards (phase 2 widen).
         let (n_ctx, offload_kqv) = crate::models::llama_context_plan_for_n_ctx(
@@ -3124,14 +3283,37 @@ impl Supervisor {
             } else {
                 crate::models::warm_kv_offload_ram_need_gb(model, need_vision)
             }
-        } else {
+        } else if lattice_rpc_peers.is_empty() {
             crate::models::placement_sys_ram_need_gb(
                 model,
                 &placement.card,
                 need_vision,
                 crate::models::DEFAULT_CPU_RAM_HEADROOM_GB,
             )
+        } else {
+            // Local weight/KV share across local + RPC peer GPUs (not a fixed GB clamp).
+            crate::models::placement_sys_ram_need_gb_for_rpc_peers(
+                model,
+                &placement.card,
+                need_vision,
+                crate::models::DEFAULT_CPU_RAM_HEADROOM_GB,
+                lattice_rpc_peers.len(),
+                0,
+            )
         };
+        let spills = !matches!(
+            placement.card.strategy,
+            crate::compute_pool::PoolStrategy::CpuOnly | crate::compute_pool::PoolStrategy::Metal
+        ) && crate::models::placement_sys_ram_need_gb(model, &placement.card, need_vision, 0) > 0;
+        let ram_guard = self.ram_ledger.lock().await;
+        if let Some(reason) = self.spill_cpu_conflict(&slot_id, spills).await {
+            drop(ram_guard);
+            self.return_worker(slot_id.clone(), worker).await;
+            return Err(crate::invoke_code::coded(
+                crate::invoke_code::InvokeErrorCode::AgentBusy,
+                reason,
+            ));
+        }
         let mut avail = self.available_sys_ram_gb().await;
         // Cold load on this slot will evict our warm resident first (make_gpu_room).
         // OS "used" still counts that mmap — credit it or we refuse after claim
@@ -3146,6 +3328,7 @@ impl Supervisor {
             }
         }
         if ram_need > avail {
+            drop(ram_guard);
             self.return_worker(slot_id.clone(), worker).await;
             return Err(crate::invoke_code::coded(
                 crate::invoke_code::InvokeErrorCode::InsufficientVram,
@@ -3171,6 +3354,10 @@ impl Supervisor {
             worker.loaded_models.clone(),
         )
         .await;
+        if spills {
+            self.mark_checkout_spill(&slot_id).await;
+        }
+        drop(ram_guard);
 
         let req_id = next_req_id();
         let stream = on_delta.is_some();
@@ -3213,17 +3400,27 @@ impl Supervisor {
                 short_completion_cutoff: model.short_completion_cutoff.clone(),
                 controls: model.controls.clone(),
                 selection: selection.clone(),
+                lattice_rpc_peers: lattice_rpc_peers.to_vec(),
             },
             on_delta,
             cancel,
             self.cancel_grace(),
+            !lattice_rpc_peers.is_empty(),
         )
         .await;
 
         if let Ok((_, _, _, _, loaded)) = &outcome {
             worker.loaded_models = loaded.clone();
         }
-        if outcome.is_err() || worker.child.try_wait().ok().flatten().is_some() {
+        // Fabric RPC peers register into ggml for the life of the worker process.
+        // After the tunnel closes those sockets are dead; the next shard job that
+        // reuses the same worker hits "send failed (size_to_send=8)" / malformed
+        // RPC and falls back to a local-only load. Always recycle after shard.
+        let shard_rpc = !lattice_rpc_peers.is_empty();
+        if outcome.is_err()
+            || shard_rpc
+            || worker.child.try_wait().ok().flatten().is_some()
+        {
             if let Err(err) = &outcome {
                 warn!(
                     slot = %slot_id,
@@ -3232,6 +3429,11 @@ impl Supervisor {
                 );
                 self.note_metal_decode_failure(&slot_id, &format!("{err:#}"))
                     .await;
+            } else if shard_rpc {
+                info!(
+                    slot = %slot_id,
+                    "respawning slot worker after lattice shard invoke"
+                );
             } else {
                 warn!(slot = %slot_id, "slot worker exited; respawning");
             }
@@ -3241,6 +3443,12 @@ impl Supervisor {
             let _ = worker.child.kill().await;
             let _ = worker.child.wait().await;
             crate::supervisor::worker_job::reap_slot_image_processes(&slot_id);
+            // Windows CUDA often keeps the previous worker's VRAM reserved for a
+            // beat after process exit. Spawning immediately made the next job see
+            // ~0.5 GB free and capacity-miss (need 4.5 GB) → fleet 503.
+            if shard_rpc {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+            }
             if let Ok(new_w) = self.spawn_plan_worker(&worker.spec).await {
                 worker = new_w;
             }
@@ -3263,6 +3471,7 @@ impl Supervisor {
         cancel: &JobCancel,
         n_ctx_override: u32,
         selection: &crate::protocol::ControlSelection,
+        lattice_rpc_peers: &[String],
     ) -> Result<(String, u32, u32, InvokeTimings, String)> {
         // Slots already claimed busy by invoke(). Pause siblings, run TP, restore.
         let sibling_pids: Vec<(String, Option<u32>)> = {
@@ -3377,10 +3586,12 @@ impl Supervisor {
                 short_completion_cutoff: model.short_completion_cutoff.clone(),
                 controls: model.controls.clone(),
                 selection: selection.clone(),
+                lattice_rpc_peers: lattice_rpc_peers.to_vec(),
             },
             on_delta,
             cancel,
             self.cancel_grace(),
+            !lattice_rpc_peers.is_empty(),
         )
         .await;
 
@@ -3436,10 +3647,15 @@ async fn spawn_worker(
     });
     let bin = crate::supervisor::worker_job::worker_image_for_slot(&agent_bin, &slot.id);
 
+    // Unique localhost GGML-RPC port per slot (fabric terminates here).
+    let rpc_port = allocate_slot_rpc_port();
+    crate::llm::register_slot_rpc_port(&slot.id, rpc_port);
+
     let mut cmd = Command::new(&bin);
     cmd.arg("worker")
         .env("SCALATTICE_WORKER_CONFIG", &boot_json)
         .env("SCALATTICE_SLOT_ID", &slot.id)
+        .env("SCALATTICE_RPC_PORT", rpc_port.to_string())
         // Worker logging owns its EnvFilter (full llama detail → agent.log).
         // Do not inherit a supervisor `RUST_LOG=warn` that would drop INFO thoughts.
         .env_remove("RUST_LOG")
@@ -3516,9 +3732,16 @@ async fn spawn_worker(
     // Handshake
     let req_id = next_req_id();
     match worker_rpc(&mut worker, WorkerRequest::Ping { id: req_id }).await {
-        Ok(WorkerResponse::Pong { incompatible, .. }) => {
+        Ok(WorkerResponse::Pong {
+            incompatible,
+            rpc_port,
+            ..
+        }) => {
             if incompatible {
                 worker.healthy = false;
+            }
+            if rpc_port > 0 {
+                crate::llm::register_slot_rpc_port(&slot.id, rpc_port);
             }
             Ok(worker)
         }
@@ -3625,6 +3848,7 @@ async fn worker_rpc_invoke_cancellable(
     mut on_delta: Option<&mut Box<dyn FnMut(String) + Send>>,
     cancel: &JobCancel,
     cancel_grace: Duration,
+    shard_load: bool,
 ) -> Result<(String, u32, u32, InvokeTimings, Vec<String>)> {
     let expect_id = request_id(&req);
     let mut line = serde_json::to_string(&req)?;
@@ -3635,7 +3859,7 @@ async fn worker_rpc_invoke_cancellable(
 
     let mut buf = String::new();
     let mut last_phase = String::from("start");
-    let mut silence = worker_silence_for_phase(&last_phase);
+    let mut silence = worker_silence_for_phase_kind(&last_phase, shard_load);
     let mut phase_started = Instant::now();
     let mut last_progress = Instant::now();
     let mut last_cloud_keepalive = Instant::now();
@@ -3656,7 +3880,7 @@ async fn worker_rpc_invoke_cancellable(
             // Decode: real timeout — the job started producing tokens.
             return Err(deadline_kill_error(&last_phase, deadline.as_secs()));
         }
-        if phase_started.elapsed() >= worker_wall_for_phase(&last_phase) {
+        if phase_started.elapsed() >= worker_wall_for_phase_kind(&last_phase, shard_load) {
             warn!(
                 slot = %worker.spec.id,
                 phase = %last_phase,
@@ -3672,7 +3896,7 @@ async fn worker_rpc_invoke_cancellable(
         let silence_left = silence
             .checked_sub(last_progress.elapsed())
             .unwrap_or(Duration::ZERO);
-        let wall_left = worker_wall_for_phase(&last_phase)
+        let wall_left = worker_wall_for_phase_kind(&last_phase, shard_load)
             .checked_sub(phase_started.elapsed())
             .unwrap_or(Duration::from_millis(1));
         let deadline_left = deadline
@@ -3783,7 +4007,7 @@ async fn worker_rpc_invoke_cancellable(
                             last_phase = phase.clone();
                             phase_started = Instant::now();
                         }
-                        silence = worker_silence_for_phase(&phase);
+                        silence = worker_silence_for_phase_kind(&phase, shard_load);
                         last_progress = Instant::now();
                         last_cloud_keepalive = Instant::now();
                         if let Some(cb) = on_delta.as_mut() {
@@ -3831,6 +4055,12 @@ async fn worker_rpc_invoke_cancellable(
                 }
             }
             _ = tokio::time::sleep(wait) => {
+                // Fabric SET_TENSOR prints no llama.cpp progress. Treat an open
+                // tunnel / pending outbox as live progress so silence cannot
+                // kill a moving shard upload.
+                if shard_load && crate::llm::fabric_transfer_busy() {
+                    last_progress = Instant::now();
+                }
                 // Keep the router stall timer alive during long mmap/load without
                 // resetting the worker silence clock (still kill at 180s of no real progress).
                 if phase_sends_cloud_keepalive(&last_phase)
@@ -3969,9 +4199,10 @@ mod tests {
     use super::{
         deadline_kill_error, nvidia_slots_unusable, phase_before_first_token,
         phase_sends_cloud_keepalive, silence_kill_error, wall_kill_error, worker_crash_retryable,
-        worker_silence_for_phase, worker_wall_for_phase, STUCK_CHECKOUT, WORKER_CLOUD_KEEPALIVE,
-        WORKER_DECODE_SILENCE, WORKER_DECODE_WALL, WORKER_FIRST_TOKEN_HOP, WORKER_INVOKE_DEADLINE,
-        WORKER_LOAD_SILENCE, WORKER_LOAD_WALL, WORKER_PREFILL_SILENCE,
+        worker_silence_for_phase, worker_silence_for_phase_kind, worker_wall_for_phase_kind,
+        STUCK_CHECKOUT, WORKER_CLOUD_KEEPALIVE, WORKER_DECODE_SILENCE, WORKER_DECODE_WALL,
+        WORKER_FIRST_TOKEN_HOP, WORKER_INVOKE_DEADLINE, WORKER_LOAD_SILENCE, WORKER_LOAD_WALL,
+        WORKER_PREFILL_SILENCE, WORKER_SHARD_LOAD_SILENCE, WORKER_SHARD_LOAD_WALL,
     };
     use crate::compute_pool::build_compute_slots;
     use crate::invoke_code::{code_of, wire_code, InvokeErrorCode};
@@ -4067,20 +4298,36 @@ mod tests {
         // Wall: load/start/evict share the cold-weight wall; prefill hops sooner.
         for phase in ["start", "load", "evict"] {
             assert_eq!(
-                worker_wall_for_phase(phase),
+                worker_wall_for_phase_kind(phase, false),
                 WORKER_LOAD_WALL,
                 "wall[{phase}]"
             );
         }
-        assert_eq!(worker_wall_for_phase("prefill"), WORKER_FIRST_TOKEN_HOP);
-        assert_eq!(worker_wall_for_phase("context"), WORKER_FIRST_TOKEN_HOP);
-        assert_eq!(worker_wall_for_phase("decode"), WORKER_DECODE_WALL);
-        assert_eq!(worker_wall_for_phase("unknown"), WORKER_FIRST_TOKEN_HOP);
+        assert_eq!(worker_wall_for_phase_kind("prefill", false), WORKER_FIRST_TOKEN_HOP);
+        assert_eq!(worker_wall_for_phase_kind("context", false), WORKER_FIRST_TOKEN_HOP);
+        assert_eq!(worker_wall_for_phase_kind("decode", false), WORKER_DECODE_WALL);
+        assert_eq!(worker_wall_for_phase_kind("unknown", false), WORKER_FIRST_TOKEN_HOP);
 
         assert!(WORKER_PREFILL_SILENCE > WORKER_DECODE_SILENCE);
         assert!(WORKER_PREFILL_SILENCE > WORKER_LOAD_SILENCE);
         assert!(WORKER_LOAD_WALL < WORKER_FIRST_TOKEN_HOP);
+        assert!(WORKER_SHARD_LOAD_WALL > WORKER_LOAD_WALL);
+        assert!(WORKER_SHARD_LOAD_WALL <= WORKER_INVOKE_DEADLINE);
+        assert!(WORKER_SHARD_LOAD_SILENCE >= WORKER_PREFILL_SILENCE);
         assert!(WORKER_FIRST_TOKEN_HOP < WORKER_INVOKE_DEADLINE);
+        assert_eq!(
+            worker_wall_for_phase_kind("load", true),
+            WORKER_SHARD_LOAD_WALL
+        );
+        assert_eq!(worker_wall_for_phase_kind("load", false), WORKER_LOAD_WALL);
+        assert_eq!(
+            worker_silence_for_phase_kind("load", true),
+            WORKER_SHARD_LOAD_SILENCE
+        );
+        assert_eq!(
+            worker_silence_for_phase_kind("load", false),
+            WORKER_PREFILL_SILENCE
+        );
         assert!(WORKER_CLOUD_KEEPALIVE < WORKER_PREFILL_SILENCE);
         // Stuck checkout must outlive the absolute invoke deadline so Full Debug
         // reclaim does not race a still-legal long decode.
@@ -4097,8 +4344,8 @@ mod tests {
                 "silence case {phase}"
             );
             assert_eq!(
-                worker_wall_for_phase(phase),
-                worker_wall_for_phase(&lower),
+                worker_wall_for_phase_kind(phase, false),
+                worker_wall_for_phase_kind(&lower, false),
                 "wall case {phase}"
             );
             assert_eq!(
@@ -4199,16 +4446,16 @@ mod tests {
             worker_silence_for_phase("load")
         );
         assert_eq!(
-            worker_wall_for_phase("evict"),
-            worker_wall_for_phase("load")
+            worker_wall_for_phase_kind("evict", false),
+            worker_wall_for_phase_kind("load", false)
         );
         assert_ne!(
             worker_silence_for_phase("evict"),
             worker_silence_for_phase("decode")
         );
         assert_ne!(
-            worker_wall_for_phase("evict"),
-            worker_wall_for_phase("decode")
+            worker_wall_for_phase_kind("evict", false),
+            worker_wall_for_phase_kind("decode", false)
         );
         assert_eq!(
             phase_sends_cloud_keepalive("evict"),
@@ -4248,7 +4495,7 @@ mod tests {
     fn changed_helpers_cover_all_known_phases_without_panic() {
         for phase in KNOWN_PHASES {
             let _ = worker_silence_for_phase(phase);
-            let _ = worker_wall_for_phase(phase);
+            let _ = worker_wall_for_phase_kind(phase, false);
             let _ = phase_before_first_token(phase);
             let _ = phase_sends_cloud_keepalive(phase);
             for err in [

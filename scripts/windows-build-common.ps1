@@ -675,6 +675,31 @@ function Test-MsvcDevEnvironmentActive {
         (Test-MsvcLinkerOnPath)
 }
 
+function Find-MsvcClExe {
+    $installPath = Get-VsInstallPath
+    if (-not $installPath) { return $null }
+    $tools = Join-Path $installPath 'VC\Tools\MSVC'
+    if (-not (Test-Path $tools)) { return $null }
+    $dirs = @(Get-ChildItem -LiteralPath $tools -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+    foreach ($dir in $dirs) {
+        $cl = Join-Path $dir.FullName 'bin\Hostx64\x64\cl.exe'
+        if (Test-Path -LiteralPath $cl) { return $cl }
+    }
+    return $null
+}
+
+function Ensure-MsvcClOnPath {
+    $existing = Get-Command cl.exe -ErrorAction SilentlyContinue
+    if ($existing) { return $existing.Source }
+
+    $cl = Find-MsvcClExe
+    if (-not $cl) { return $null }
+    $bin = Split-Path -Parent $cl
+    $env:Path = "$bin;$env:Path"
+    Write-Host "==> Prepended MSVC bin (cl missing after VsDevCmd): $bin"
+    return $cl
+}
+
 function Import-VsDevEnvironment {
     Remove-GitUsrBinFromPath
 
@@ -688,43 +713,137 @@ function Import-VsDevEnvironment {
 
     $installPath = Get-VsInstallPath
     if (-not $installPath) {
-        Write-Error "Visual Studio C++ tools not found - run scripts\setup-windows-build.cmd"
+        throw "Visual Studio C++ tools not found - run scripts\setup-windows-build.cmd"
     }
 
     $devCmd = Join-Path $installPath "Common7\Tools\VsDevCmd.bat"
     if (-not (Test-Path $devCmd)) {
-        Write-Error "VsDevCmd.bat not found under $installPath"
+        throw "VsDevCmd.bat not found under $installPath"
     }
 
     Write-Host "==> Loading MSVC environment from VsDevCmd.bat"
-    $envDump = cmd.exe /c "`"$devCmd`" -no_logo -arch=amd64 -host_arch=amd64 && set"
+    # cmd may emit UTF-16-ish noise; normalize to lines and apply every VAR=value.
+    $envDump = & cmd.exe /c "`"$devCmd`" -no_logo -arch=amd64 -host_arch=amd64 && set" 2>&1 |
+        ForEach-Object { "$_" }
     foreach ($line in $envDump) {
-        $eq = $line.IndexOf('=')
+        $text = [string]$line
+        $eq = $text.IndexOf('=')
         if ($eq -lt 1) { continue }
-        $name = $line.Substring(0, $eq)
-        $value = $line.Substring($eq + 1)
-        [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+        $name = $text.Substring(0, $eq)
+        # Skip cmd junk / VS banners mistaken for env vars.
+        if ($name -match '[\s<>]') { continue }
+        $value = $text.Substring($eq + 1)
+        Set-Item -Path "Env:$name" -Value $value
     }
 
+    [void](Ensure-MsvcClOnPath)
+
     if (-not (Test-MsvcDevEnvironmentActive)) {
-        Write-Error "MSVC environment incomplete after VsDevCmd.bat (INCLUDE/LIB or cl.exe missing)"
+        $clHint = Find-MsvcClExe
+        throw @"
+MSVC environment incomplete after VsDevCmd.bat (INCLUDE/LIB or cl.exe missing).
+  VS install: $installPath
+  cl candidate: $(if ($clHint) { $clHint } else { '(none - install VS Build Tools workload Desktop development with C++)' })
+Open 'x64 Native Tools Command Prompt for VS' and confirm cl.exe works, then re-run.
+"@
     }
     Write-Host "==> MSVC cl:   $((Get-Command cl.exe).Source)"
     Write-Host "==> MSVC link: $((Get-Command link.exe).Source)"
     Ensure-VsCmakeOnPath
 }
 
+function Compress-BuildPathForCuda {
+    # nvcc re-runs vcvars64.bat; if PATH is already long, that bat fails with
+    # "The input line is too long" and CUDA compiler id dies. Keep only build tools.
+    $keep = New-Object System.Collections.Generic.List[string]
+    $add = {
+        param([string]$Dir)
+        if (-not $Dir) { return }
+        $Dir = $Dir.Trim().TrimEnd('\')
+        if (-not $Dir -or -not (Test-Path -LiteralPath $Dir)) { return }
+        foreach ($existing in $keep) {
+            if ([string]::Equals($existing, $Dir, [StringComparison]::OrdinalIgnoreCase)) { return }
+        }
+        [void]$keep.Add($Dir)
+    }
+
+    foreach ($name in @(
+            'cl', 'link', 'lib', 'rc', 'mt', 'cmake', 'ninja', 'nvcc',
+            'cargo', 'rustc', 'rustup', 'git', 'glslc'
+        )) {
+        $cmd = Get-Command "$name.exe" -ErrorAction SilentlyContinue
+        if ($cmd) { & $add (Split-Path -Parent $cmd.Source) }
+    }
+
+    $roots = @(
+        (Get-VsInstallPath),
+        (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits'),
+        (Join-Path $env:ProgramFiles 'CMake'),
+        (Join-Path ${env:ProgramFiles(x86)} 'CMake'),
+        $env:CUDA_PATH,
+        'C:\VulkanSDK',
+        'C:\Rust',
+        'C:\ar\rust',
+        (Join-Path $env:USERPROFILE '.cargo\bin'),
+        (Join-Path $env:SystemRoot 'System32'),
+        $env:SystemRoot,
+        (Join-Path $env:SystemRoot 'System32\Wbem'),
+        (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0')
+    ) | Where-Object { $_ }
+
+    foreach ($part in @($env:Path -split ';' | Where-Object { $_ })) {
+        $full = $part.Trim().TrimEnd('\')
+        if (-not $full) { continue }
+        foreach ($root in $roots) {
+            $rootTrim = ([string]$root).TrimEnd('\')
+            if ($full.StartsWith($rootTrim, [StringComparison]::OrdinalIgnoreCase)) {
+                & $add $full
+                break
+            }
+        }
+    }
+
+    # Prefer MSVC HostX64 ahead of everything else.
+    $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
+    if ($cl) {
+        $msvcBin = (Split-Path -Parent $cl.Source).TrimEnd('\')
+        $ordered = New-Object System.Collections.Generic.List[string]
+        [void]$ordered.Add($msvcBin)
+        foreach ($entry in $keep) {
+            if (-not [string]::Equals($entry, $msvcBin, [StringComparison]::OrdinalIgnoreCase)) {
+                [void]$ordered.Add($entry)
+            }
+        }
+        $keep = $ordered
+    }
+
+    $before = $env:Path.Length
+    $env:Path = ($keep -join ';')
+    Write-Host "==> Compressed PATH for CUDA/nvcc: $before -> $($env:Path.Length) chars ($($keep.Count) entries)"
+    if ($env:Path.Length -gt 6000) {
+        Write-Warning "PATH still long ($($env:Path.Length)); nvcc/vcvars may fail with 'input line is too long'"
+    }
+}
+
 function Set-CmakeNinjaMsvcEnv {
-    Import-VsDevEnvironment | Out-Null
+    Import-VsDevEnvironment
 
     $cl = (Get-Command cl.exe -ErrorAction SilentlyContinue).Source
     if (-not $cl) {
-        Write-Error "cl.exe not found for CMake"
+        $cl = Ensure-MsvcClOnPath
+    }
+    if (-not $cl) {
+        throw "cl.exe not found for CMake/CUDA - install VS Build Tools C++ workload"
     }
 
     $env:CC = $cl
     $env:CXX = $cl
+    # nvcc invokes the host compiler by name; pin full path so CUDA enable_language
+    # does not fail with "'cl.exe' is not recognized" in a stripped PATH.
+    $env:CUDAHOSTCXX = $cl
+    $env:CMAKE_CUDA_HOST_COMPILER = $cl
     $env:CMAKE_GENERATOR = "Ninja"
+    $env:CMAKE_OBJECT_PATH_MAX = "512"
 
     $ninja = Get-Command ninja.exe -ErrorAction SilentlyContinue
     if ($ninja) {
@@ -733,10 +852,25 @@ function Set-CmakeNinjaMsvcEnv {
         Write-Warning "ninja.exe not found on PATH"
     }
 
-    $env:CMAKE_ARGS = "-DCMAKE_C_COMPILER=`"$cl`" -DCMAKE_CXX_COMPILER=`"$cl`" -DCMAKE_OBJECT_PATH_MAX=512"
+    # Do NOT set CMAKE_ARGS: llama-cpp-sys/cmake-rs forwards CMAKE_* env vars as
+    # -D CMAKE_ARGS=... which pollutes configure and is unused by the project.
+    Remove-Item Env:CMAKE_ARGS -ErrorAction SilentlyContinue
+
+    Compress-BuildPathForCuda
+
+    # Re-resolve after PATH compression.
+    $cl = (Get-Command cl.exe -ErrorAction SilentlyContinue).Source
+    if (-not $cl) {
+        throw "cl.exe lost after PATH compression"
+    }
+    $env:CC = $cl
+    $env:CXX = $cl
+    $env:CUDAHOSTCXX = $cl
+    $env:CMAKE_CUDA_HOST_COMPILER = $cl
 
     Write-Host "==> CMAKE_GENERATOR=Ninja"
     Write-Host "==> CC/CXX=$cl"
+    Write-Host "==> CUDAHOSTCXX=$cl"
     if ($ninja) {
         Write-Host "==> CMAKE_MAKE_PROGRAM=$($ninja.Source)"
     }
@@ -827,15 +961,12 @@ function Clear-LlamaCmakeCache {
             }
         foreach ($unit in $unitDirs) {
             $outDir = Join-Path $unit.FullName "out"
-            $cmakeDir = Join-Path $outDir "build"
-            $ninja = Join-Path $cmakeDir "build.ninja"
-            if ((Test-Path $cmakeDir) -and -not (Test-Path $ninja)) {
-                Write-Host "==> Clearing broken CMake tree (missing build.ninja): $cmakeDir"
-                Remove-Item $cmakeDir -Recurse -Force -ErrorAction SilentlyContinue
-                $cleared++
-            } elseif (Test-Path $cmakeDir) {
-                Write-Host "==> Clearing stale CMake cache: $cmakeDir"
-                Remove-Item $cmakeDir -Recurse -Force -ErrorAction SilentlyContinue
+            # Wipe all of out/ (not only out/build). A half-finished cmake
+            # --target install leaves install manifests/prefix paths that make
+            # the next build.rs unwrap NotFound (Win32 3) even after configure.
+            if (Test-Path $outDir) {
+                Write-Host "==> Clearing llama-cpp out tree: $outDir"
+                Remove-Item $outDir -Recurse -Force -ErrorAction SilentlyContinue
                 $cleared++
             }
         }
@@ -881,8 +1012,31 @@ function Find-VulkanSdkRoot {
     return $null
 }
 
+function Ensure-VulkanSdk {
+    $sdk = Find-VulkanSdkRoot
+    if ($sdk) {
+        Write-Host "==> Vulkan SDK already installed: $sdk"
+        return $sdk
+    }
+    Write-Host "==> Installing LunarG Vulkan SDK via Chocolatey"
+    Ensure-Chocolatey
+    Invoke-Choco @("install", "-y", "--no-progress", "vulkan-sdk")
+    $sdk = Find-VulkanSdkRoot
+    if (-not $sdk) {
+        Write-Error @"
+Vulkan SDK not found after install (need Bin\glslc.exe).
+Install from https://vulkan.lunarg.com/ (core components), then re-run.
+Default folder: C:\VulkanSDK\<version>
+"@
+    }
+    return $sdk
+}
+
 function Import-VulkanSdkEnv {
     $sdk = Find-VulkanSdkRoot
+    if (-not $sdk) {
+        $sdk = Ensure-VulkanSdk
+    }
     if (-not $sdk) {
         Write-Error @"
 Vulkan SDK not found (need Bin\glslc.exe for win-gpu Vulkan builds).

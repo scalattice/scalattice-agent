@@ -65,6 +65,31 @@ Set-ShortCargoTargetDir
 Set-WindowsBuildParallelism -Jobs 4
 Clear-LlamaCmakeCache
 
+# Cross-machine shard fabric needs ggml-rpc (CMake default is OFF).
+$env:GGML_RPC = if ($env:GGML_RPC) { $env:GGML_RPC } else { 'ON' }
+$targetRoot = Get-CargoTargetRoot
+Get-ChildItem -Path $targetRoot -Recurse -Filter 'CMakeCache.txt' -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -match 'llama-cpp-sys-2.*[\\/]out[\\/]build[\\/]CMakeCache\.txt$' } |
+    ForEach-Object {
+        $text = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
+        if ($text -match 'GGML_RPC:BOOL=OFF') {
+            Write-Host "==> cleared llama.cpp cache with GGML_RPC=OFF ($($_.DirectoryName))"
+            Remove-Item -LiteralPath $_.DirectoryName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+$ensureRpc = Join-Path $PSScriptRoot 'ensure-rpc-hash-threshold.sh'
+if (Test-Path -LiteralPath $ensureRpc) {
+    $bash = Get-Command bash.exe -ErrorAction SilentlyContinue
+    if ($bash) {
+        & $bash.Source $ensureRpc
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "ensure-rpc-hash-threshold.sh failed with exit code $LASTEXITCODE"
+        }
+    } else {
+        Write-Host '==> bash not on PATH; skipping HASH_THRESHOLD patch (GGML_RPC still ON)'
+    }
+}
+
 # win-gpu = CUDA + Vulkan (replaces default Linux `gpu` feature set on Windows CI)
 # Delay-load NVIDIA/Vulkan so the agent can start on CPU-only PCs / GitHub-hosted VMs.
 # build.rs also sets these when the matching Cargo features are on.

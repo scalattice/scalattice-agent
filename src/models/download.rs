@@ -58,6 +58,9 @@ pub fn is_retryable_transfer_error(err: &anyhow::Error) -> bool {
     {
         return false;
     }
+    if text.contains("download cancelled") || text.contains("download destination removed") {
+        return false;
+    }
     text.contains("end of file")
         || text.contains("error decoding response body")
         || text.contains("error reading a body")
@@ -120,13 +123,32 @@ async fn finalize_download(tmp: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn download_stop_reason(
+    tmp: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<&'static str> {
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Some("download cancelled");
+    }
+    if let Some(parent) = tmp.parent() {
+        if !parent.exists() {
+            return Some("download destination removed");
+        }
+    }
+    None
+}
+
 async fn stream_url_once(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
     tmp: &Path,
     auth_token: Option<&str>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
+    if let Some(reason) = download_stop_reason(tmp, cancel) {
+        bail!("{reason} for {}", dest.display());
+    }
     let existing = part_len(tmp).await;
     let mut request = client.get(url);
     if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
@@ -183,6 +205,10 @@ async fn stream_url_once(
     let mut stream = response.bytes_stream();
     let mut written = start_at;
     while let Some(chunk) = stream.next().await {
+        if let Some(reason) = download_stop_reason(tmp, cancel) {
+            drop(file);
+            bail!("{reason} for {}", dest.display());
+        }
         let chunk = chunk.context("read download chunk")?;
         written = written.saturating_add(chunk.len() as u64);
         file.write_all(&chunk)
@@ -210,7 +236,12 @@ async fn stream_url_once(
     finalize_download(tmp, dest).await
 }
 
-async fn stream_url_to_file(url: &str, dest: &Path, auth_token: Option<&str>) -> Result<()> {
+async fn stream_url_to_file(
+    url: &str,
+    dest: &Path,
+    auth_token: Option<&str>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
     let client = reqwest::Client::builder()
         .user_agent("scalattice-agent")
         .redirect(reqwest::redirect::Policy::limited(8))
@@ -228,7 +259,7 @@ async fn stream_url_to_file(url: &str, dest: &Path, auth_token: Option<&str>) ->
     let tmp = dest.with_extension("part");
     let mut last_err = None;
     for attempt in 1..=DOWNLOAD_RETRIES {
-        match stream_url_once(&client, url, dest, &tmp, auth_token).await {
+        match stream_url_once(&client, url, dest, &tmp, auth_token, cancel).await {
             Ok(()) => return Ok(()),
             Err(err) => {
                 if !is_retryable_transfer_error(&err) || attempt == DOWNLOAD_RETRIES {
@@ -321,6 +352,7 @@ async fn download_hf_file(
     weights: &ModelWeights,
     repo_path: &str,
     token: Option<&str>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     let dest = target_gguf_path(runtime_model, repo_path);
     if is_manifest_weight_file(runtime_model, &dest) {
@@ -350,7 +382,7 @@ async fn download_hf_file(
     );
 
     info!("downloading {} -> {}", weights.repo.trim(), dest.display());
-    stream_url_to_file(&url, &dest, token).await?;
+    stream_url_to_file(&url, &dest, token, cancel).await?;
     verify_downloaded_weight(runtime_model, weights, repo_path).await
 }
 
@@ -360,6 +392,7 @@ async fn download_mirror_file(
     repo_path: &str,
     mirror_url: &str,
     agent_token: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     assert_allowed_mirror_url(mirror_url)?;
     let dest = target_gguf_path(runtime_model, repo_path);
@@ -377,7 +410,7 @@ async fn download_mirror_file(
 
     ensure_model_dir(runtime_model).context("create model cache directory")?;
     info!("downloading from Scalattice mirror -> {}", dest.display());
-    stream_url_to_file(mirror_url, &dest, Some(agent_token)).await?;
+    stream_url_to_file(mirror_url, &dest, Some(agent_token), cancel).await?;
     verify_downloaded_weight(runtime_model, weights, repo_path).await
 }
 
@@ -385,6 +418,7 @@ pub async fn download_hf_gguf(
     runtime_model: &str,
     weights: &ModelWeights,
     token: Option<&str>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     if weights.source != "huggingface" {
         bail!("unsupported weight source: {}", weights.source);
@@ -399,7 +433,7 @@ pub async fn download_hf_gguf(
     }
 
     for repo_path in weight_filenames(weights) {
-        download_hf_file(runtime_model, weights, repo_path, token).await?;
+        download_hf_file(runtime_model, weights, repo_path, token, cancel).await?;
     }
 
     write_manifest(runtime_model, weights)?;
@@ -412,6 +446,7 @@ async fn download_mirror_gguf(
     runtime_model: &str,
     weights: &ModelWeights,
     agent_token: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     if cached_weights_verified(runtime_model, weights).await {
         info!("model already cached for {runtime_model}");
@@ -429,7 +464,15 @@ async fn download_mirror_gguf(
         }
         let mirror_url = mirror_url_for_filename(weights, repo_path)
             .with_context(|| format!("derive mirror URL for {repo_path}"))?;
-        download_mirror_file(runtime_model, weights, repo_path, &mirror_url, agent_token).await?;
+        download_mirror_file(
+            runtime_model,
+            weights,
+            repo_path,
+            &mirror_url,
+            agent_token,
+            cancel,
+        )
+        .await?;
     }
 
     write_manifest(runtime_model, weights)?;
@@ -474,6 +517,12 @@ pub async fn download_catalog_model(
         && crate::models::verify::catalog_weight_digests_ok(runtime_for_ready, weights).await
     {
         info!("model already cached for {runtime_for_ready}");
+        if let Some(path) = crate::models::resolve_model_gguf(runtime_for_ready) {
+            crate::llm::spawn_prime_runtime_model(runtime_for_ready.to_string(), path);
+        }
+        if let Err(err) = crate::lattice_piece::assign_from_catalog(model) {
+            warn!("lattice piece assign (cached) for {}: {err:#}", model.model_id);
+        }
         return Ok(());
     }
     crate::specs::refresh_disk_full_flag();
@@ -506,8 +555,16 @@ pub async fn download_catalog_model(
     };
 
     if prefer_scalattice_mirror(weights) {
-        match download_mirror_gguf(runtime_model, weights, agent_token).await {
-            Ok(()) => return Ok(()),
+        match download_mirror_gguf(runtime_model, weights, agent_token, Some(cancel)).await {
+            Ok(()) => {
+                if let Some(path) = crate::models::resolve_model_gguf(runtime_model) {
+                    crate::llm::spawn_prime_runtime_model(runtime_model.to_string(), path);
+                }
+                if let Err(err) = crate::lattice_piece::assign_from_catalog(model) {
+                    warn!("lattice piece assign (mirror) for {}: {err:#}", model.model_id);
+                }
+                return Ok(());
+            }
             Err(err) => {
                 if is_no_space_error(&err) {
                     warn!("Scalattice mirror download failed (disk full); not trying Hugging Face: {err:#}");
@@ -523,7 +580,14 @@ pub async fn download_catalog_model(
         }
     }
 
-    download_hf_gguf(runtime_model, weights, hf_token).await
+    download_hf_gguf(runtime_model, weights, hf_token, Some(cancel)).await?;
+    if let Some(path) = crate::models::resolve_model_gguf(runtime_model) {
+        crate::llm::spawn_prime_runtime_model(runtime_model.to_string(), path);
+    }
+    if let Err(err) = crate::lattice_piece::assign_from_catalog(model) {
+        warn!("lattice piece assign (hf) for {}: {err:#}", model.model_id);
+    }
+    Ok(())
 }
 
 pub fn is_no_space_error(err: &anyhow::Error) -> bool {

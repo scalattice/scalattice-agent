@@ -726,6 +726,7 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer",
  "crypto-common",
+ "subtle",
 ]
 
 [[package]]
@@ -1436,6 +1437,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest",
+]
+
+[[package]]
 name = "http"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1942,8 +1952,7 @@ dependencies = [
 [[package]]
 name = "llama-cpp-sys-2"
 version = "0.1.154"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13a9ea2ce0cdc20bcb1870534022e340b391663f8fe09133951e2fe37fbc29cf"
+source = "git+https://github.com/utilityai/llama-cpp-rs?rev=bed81ad4ab1a6c904b11d425608e50f976d8ea62#bed81ad4ab1a6c904b11d425608e50f976d8ea62"
 dependencies = [
  "bindgen",
  "cc",
@@ -3303,9 +3312,11 @@ dependencies = [
  "flate2",
  "futures-util",
  "hf-hub",
+ "hmac",
  "image",
  "libc",
  "llama-cpp-2",
+ "llama-cpp-sys-2",
  "reqwest",
  "rustls",
  "serde",

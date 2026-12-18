@@ -255,7 +255,7 @@ fn card_for_devices(
 /// Partition enabled devices into independent compute slots.
 ///
 /// - Each discrete NVIDIA GPU → its own Single slot (CVD pin in the worker).
-/// - Homogeneous NVIDIA siblings share a `tp_group` so large models can claim them together.
+/// - All NVIDIA siblings (matched or mixed) share a `tp_group` so large models can claim them together.
 /// - Each AMD/Intel discrete / iGPU → Vulkan slot (when feature enabled).
 /// - CPU → system-RAM slot when that device is on (or when no CPU row exists).
 ///   A dashboard-disabled CPU is not a slot. Metal does not get a second CPU process.
@@ -298,12 +298,9 @@ pub fn build_compute_slots(devices: &[ComputeDevice]) -> Result<ComputePlan> {
     let mut slots = Vec::new();
     let mut tp_groups: HashMap<String, Vec<u32>> = HashMap::new();
 
-    let cuda_homogeneous = {
-        let names: Vec<String> = cuda.iter().map(|(d, _, _)| d.name.clone()).collect();
-        let vrams: Vec<u32> = cuda.iter().map(|(_, _, v)| *v).collect();
-        cuda.len() >= 2 && cuda_name_vram_homogeneous(&names, &vrams)
-    };
-    let tp_group_id = if cuda_homogeneous {
+    // Any 2+ NVIDIA cards form one pod group. Matched cards load tensor-split;
+    // mixed SKU/VRAM load layer-split by free VRAM (see model_params_for_pool).
+    let tp_group_id = if cuda.len() >= 2 {
         Some("cuda-tp-0".to_string())
     } else {
         None
@@ -1253,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_gpus_become_independent_slots() {
+    fn mixed_gpus_are_independent_slots_in_one_pod_group() {
         let plan = build_compute_slots(&[
             ComputeDevice {
                 id: "nvidia:0".into(),
@@ -1284,7 +1281,7 @@ mod tests {
             },
         ])
         .unwrap();
-        assert!(plan.tp_groups.is_empty());
+        assert_eq!(plan.tp_groups.len(), 1);
         let cuda: Vec<_> = plan
             .slots
             .iter()
@@ -1292,7 +1289,7 @@ mod tests {
             .collect();
         assert_eq!(cuda.len(), 2);
         assert!(plan.slots.iter().any(|s| s.id == "cpu-0"));
-        assert!(cuda.iter().all(|s| s.tp_group.is_none()));
+        assert!(cuda.iter().all(|s| s.tp_group.as_deref() == Some("cuda-tp-0")));
         assert_eq!(cuda[0].card.cuda_device_ids, vec![0]);
     }
 
