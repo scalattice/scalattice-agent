@@ -23,7 +23,10 @@ while IFS= read -r -d '' f; do
   fi
 
   if grep -q 'HASH_THRESHOLD = 10 \* 1024 \* 1024' "$f"; then
-    sed -i 's/HASH_THRESHOLD = 10 \* 1024 \* 1024/HASH_THRESHOLD = 1 * 1024 * 1024/' "$f"
+    # Portable in-place edit: GNU sed -i breaks BSD/macOS (`sed: -i may not be used with stdin`).
+    tmp="$(mktemp)"
+    sed 's/HASH_THRESHOLD = 10 \* 1024 \* 1024/HASH_THRESHOLD = 1 * 1024 * 1024/' "$f" >"$tmp"
+    mv "$tmp" "$f"
     echo "patched $f -> 1 MiB HASH_THRESHOLD"
     patched_threshold=1
   elif grep -q 'HASH_THRESHOLD = 1 \* 1024 \* 1024' "$f"; then
